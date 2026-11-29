@@ -25,15 +25,14 @@ not a reimplementation of Chrome or the Chromium rendering engine.
   button to open the download page when an update is available
 - Six anime-inspired animated browser themes: original, sakura, starlight,
   aurora, sunset, and neon; the selected theme is saved with the session
-- Memory saver: keeps up to two tabs rendered; older inactive tabs reopen at
-  their latest URL when selected. Unsaved page state and back/forward history
-  in discarded tabs are not retained.
 
 The saved session stores tab titles and URLs in the operating system's local
 application data directory. Download history is saved separately in local
 application data; Windows downloads are stored in `D:\Chromee\file`, while
 other platforms use the operating system's Downloads directory. The browser
-does not save form contents, page memory, or per-tab navigation history.
+does not save form contents, page memory, or per-tab navigation history across
+restarts. Open tabs remain rendered while the app is running, preserving their
+page state and in-page navigation history when switching between tabs.
 
 ## Run
 

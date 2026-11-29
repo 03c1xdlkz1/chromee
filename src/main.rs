@@ -34,7 +34,6 @@ const MAX_DOWNLOAD_HISTORY: usize = 20;
 const MAX_GIF_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GIF_PREVIEWS: usize = 3;
 const START_URL: &str = "https://www.google.com";
-const MAX_LIVE_TABS: usize = 2;
 const RELEASES_URL: &str = "https://github.com/03c1xdlkz1/chromee/releases/latest";
 const RELEASE_API_URL: &str = "https://api.github.com/repos/03c1xdlkz1/chromee/releases/latest";
 const THEMES: [&str; 6] = ["classic", "sakura", "starlight", "aurora", "sunset", "neon"];
@@ -110,7 +109,6 @@ struct Tab {
     title: String,
     url: String,
     webview: Option<WebView>,
-    last_used: u64,
 }
 #[derive(Debug, Deserialize, Serialize)]
 struct SavedSession {
@@ -167,7 +165,6 @@ struct Browser {
     tabs: Vec<Tab>,
     active_tab: Option<u64>,
     next_tab_id: u64,
-    usage_clock: u64,
     modifiers: ModifiersState,
     theme: String,
     telex_enabled: bool,
@@ -193,7 +190,6 @@ impl Browser {
             tabs: Vec::new(),
             active_tab: None,
             next_tab_id: 1,
-            usage_clock: 0,
             modifiers: ModifiersState::empty(),
             theme: default_theme(),
             telex_enabled: default_telex_enabled(),
@@ -222,7 +218,6 @@ impl Browser {
             title: "New tab".to_owned(),
             url: url.to_owned(),
             webview: Some(webview),
-            last_used: 0,
         });
         self.activate_tab(id);
     }
@@ -426,7 +421,6 @@ impl Browser {
         }
 
         self.active_tab = Some(id);
-        self.usage_clock = self.usage_clock.wrapping_add(1);
         for tab in &self.tabs {
             if let Some(webview) = &tab.webview {
                 if let Err(error) = webview.set_visible(tab.id == id) {
@@ -434,10 +428,6 @@ impl Browser {
                 }
             }
         }
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-            tab.last_used = self.usage_clock;
-        }
-        self.evict_inactive_tabs();
         self.update_toolbar();
         self.save_session();
         if self.downloads_open {
@@ -445,25 +435,6 @@ impl Browser {
                 self.download_panel = None;
             }
             self.show_download_panel();
-        }
-    }
-
-    fn evict_inactive_tabs(&mut self) {
-        while self.tabs.iter().filter(|tab| tab.webview.is_some()).count() > MAX_LIVE_TABS {
-            let candidate = self
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(_, tab)| Some(tab.id) != self.active_tab)
-                .filter(|(_, tab)| tab.webview.is_some())
-                .min_by_key(|(_, tab)| tab.last_used)
-                .map(|(index, _)| index);
-            let Some(index) = candidate else {
-                break;
-            };
-            if let Some(tab) = self.tabs.get_mut(index) {
-                tab.webview = None;
-            }
         }
     }
 
@@ -955,7 +926,6 @@ impl Browser {
                 title: tab.title,
                 url: tab.url,
                 webview: None,
-                last_used: 0,
             })
             .collect();
         self.next_tab_id = self
