@@ -20,6 +20,9 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Run Rust tests
+        run: cargo test --all-targets
+
       - name: Build release executable
         run: cargo build --release
 

@@ -12,6 +12,10 @@ not a reimplementation of Chrome or the Chromium rendering engine.
 - Back, forward, and reload controls
 - `Ctrl+T`, `Ctrl+W`, and `Ctrl+L` shortcuts (`Command` on macOS)
 - Automatically saves open tabs and restores them on the next launch
+- Checks the latest GitHub release in the background at startup and offers a
+  button to open the download page when an update is available
+- Six anime-inspired animated browser themes: original, sakura, starlight,
+  aurora, sunset, and neon; the selected theme is saved with the session
 - Memory saver: keeps up to two tabs rendered; older inactive tabs reopen at
   their latest URL when selected. Unsaved page state and back/forward history
   in discarded tabs are not retained.
@@ -39,7 +43,8 @@ The `Windows installer` GitHub Actions workflow builds the 64-bit release and
 packages `Chromee-Setup.exe`. Run it from the Actions tab with **Run workflow**,
 then download the `chromee-windows-installer` artifact. The installer expects
 the Microsoft Edge WebView2 Runtime to be present; Windows 11 normally includes
-it.
+it. Update checks require an internet connection and query the latest release
+on GitHub without blocking the browser window.
 
 This prototype has not been benchmarked against Chrome; page rendering and
 startup performance depend on the platform WebView. Features such as profile

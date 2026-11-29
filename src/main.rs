@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, thread, time::Duration};
 use url::Url;
 use winit::{
     application::ApplicationHandler,
@@ -14,6 +14,9 @@ use wry::{dpi::Position, PageLoadEvent, Rect, WebView, WebViewBuilder};
 const TOOLBAR_HEIGHT: u32 = 96;
 const START_URL: &str = "https://www.google.com";
 const MAX_LIVE_TABS: usize = 2;
+const RELEASES_URL: &str = "https://github.com/03c1xdlkz1/chromee/releases/latest";
+const RELEASE_API_URL: &str = "https://api.github.com/repos/03c1xdlkz1/chromee/releases/latest";
+const THEMES: [&str; 5] = ["classic", "sakura", "starlight", "aurora", "sunset"];
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -25,6 +28,8 @@ enum UiAction {
     Back,
     Forward,
     Reload,
+    OpenUpdate,
+    SetTheme { theme: String },
 }
 
 #[derive(Debug)]
@@ -32,6 +37,7 @@ enum UserEvent {
     Ui(String),
     PageUrl { id: u64, url: String },
     PageTitle { id: u64, title: String },
+    UpdateCheck(Result<Option<String>, String>),
 }
 
 struct Tab {
@@ -46,6 +52,8 @@ struct Tab {
 struct SavedSession {
     tabs: Vec<SavedTab>,
     active_tab: Option<u64>,
+    #[serde(default = "default_theme")]
+    theme: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -63,6 +71,10 @@ struct Browser {
     next_tab_id: u64,
     usage_clock: u64,
     modifiers: ModifiersState,
+    theme: String,
+    update_message: Option<String>,
+    update_available: bool,
+    update_check_started: bool,
     proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -76,6 +88,10 @@ impl Browser {
             next_tab_id: 1,
             usage_clock: 0,
             modifiers: ModifiersState::empty(),
+            theme: default_theme().to_owned(),
+            update_message: Some("Đang kiểm tra cập nhật...".to_owned()),
+            update_available: false,
+            update_check_started: false,
             proxy,
         }
     }
@@ -249,6 +265,24 @@ impl Browser {
             UiAction::SelectTab { id } => self.activate_tab(id),
             UiAction::Back => self.navigate_history(HistoryAction::Back),
             UiAction::Forward => self.navigate_history(HistoryAction::Forward),
+            UiAction::OpenUpdate => {
+                if self.update_available {
+                    if let Err(error) = open::that(RELEASES_URL) {
+                        eprintln!("Could not open the Chromee release page: {error}");
+                        self.update_message = Some("Không mở được trang cập nhật".to_owned());
+                        self.update_toolbar();
+                    }
+                }
+            }
+            UiAction::SetTheme { theme } => {
+                if is_supported_theme(&theme) {
+                    self.theme = theme;
+                    self.update_toolbar();
+                    self.save_session();
+                } else {
+                    eprintln!("Ignoring unsupported browser theme");
+                }
+            }
             UiAction::Reload => {
                 if let Some(tab) = self.active_tab_mut() {
                     if let Some(webview) = tab.webview.as_ref() {
@@ -281,6 +315,9 @@ impl Browser {
         };
         let state = ToolbarState {
             active_tab: active_id,
+            theme: self.theme.clone(),
+            update_message: self.update_message.clone(),
+            update_available: self.update_available,
             tabs: self
                 .tabs
                 .iter()
@@ -318,6 +355,7 @@ impl Browser {
                 })
                 .collect(),
             active_tab: self.active_tab,
+            theme: self.theme.clone(),
         };
         let result = (|| {
             let parent = path.parent().ok_or_else(|| {
@@ -333,6 +371,11 @@ impl Browser {
     }
 
     fn restore_session(&mut self, session: SavedSession) {
+        self.theme = if is_supported_theme(&session.theme) {
+            session.theme
+        } else {
+            default_theme().to_owned()
+        };
         self.tabs = session
             .tabs
             .into_iter()
@@ -363,6 +406,41 @@ impl Browser {
         } else {
             self.create_tab(START_URL);
         }
+    }
+
+    fn start_update_check(&mut self) {
+        if self.update_check_started {
+            return;
+        }
+        self.update_check_started = true;
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let result = check_for_update();
+            if let Err(error) = &result {
+                eprintln!("Could not check for Chromee updates: {error}");
+            }
+            if let Err(error) = proxy.send_event(UserEvent::UpdateCheck(result)) {
+                eprintln!("Could not notify browser about update check: {error}");
+            }
+        });
+    }
+
+    fn handle_update_result(&mut self, result: Result<Option<String>, String>) {
+        match result {
+            Ok(Some(version)) => {
+                self.update_message = Some(format!("Có bản mới: {version}"));
+                self.update_available = true;
+            }
+            Ok(None) => {
+                self.update_message = Some("Chromee đã mới nhất".to_owned());
+                self.update_available = false;
+            }
+            Err(_) => {
+                self.update_message = Some("Chưa kiểm tra được cập nhật".to_owned());
+                self.update_available = false;
+            }
+        }
+        self.update_toolbar();
     }
 
     fn resize_webviews(&self, size: PhysicalSize<u32>) {
@@ -458,6 +536,7 @@ impl ApplicationHandler<UserEvent> for Browser {
             Ok(toolbar) => {
                 self.window = Some(window);
                 self.toolbar = Some(toolbar);
+                self.start_update_check();
                 if let Some(session) = load_session() {
                     self.restore_session(session);
                 } else {
@@ -495,6 +574,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.update_toolbar();
                 self.save_session();
             }
+            UserEvent::UpdateCheck(result) => self.handle_update_result(result),
         }
     }
 
@@ -529,6 +609,9 @@ impl ApplicationHandler<UserEvent> for Browser {
 #[derive(Serialize)]
 struct ToolbarState {
     active_tab: u64,
+    theme: String,
+    update_message: Option<String>,
+    update_available: bool,
     tabs: Vec<ToolbarTab>,
 }
 
@@ -542,6 +625,47 @@ struct ToolbarTab {
 enum HistoryAction {
     Back,
     Forward,
+}
+
+#[derive(Deserialize)]
+struct LatestRelease {
+    tag_name: String,
+}
+
+fn default_theme() -> &'static str {
+    "classic"
+}
+
+fn check_for_update() -> Result<Option<String>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(4))
+        .user_agent(concat!("Chromee/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let release: LatestRelease = client
+        .get(RELEASE_API_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| error.to_string())?
+        .json()
+        .map_err(|error| error.to_string())?;
+    let version = release.tag_name.trim_start_matches('v');
+    is_newer_version(version, env!("CARGO_PKG_VERSION"))
+        .map(|is_newer| is_newer.then(|| version.to_owned()))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> Result<bool, String> {
+    let latest = semver::Version::parse(latest.trim_start_matches('v'))
+        .map_err(|error| error.to_string())?;
+    let current = semver::Version::parse(current.trim_start_matches('v'))
+        .map_err(|error| error.to_string())?;
+    Ok(latest > current)
+}
+
+fn is_supported_theme(theme: &str) -> bool {
+    THEMES.contains(&theme)
 }
 
 fn toolbar_bounds(size: PhysicalSize<u32>, toolbar_height: u32) -> Rect {
@@ -634,7 +758,23 @@ const TOOLBAR_HTML: &str = r#"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f4f6fa;color:#192230;font:14px system-ui,-apple-system,sans-serif}
-.tabs{height:42px;display:flex;align-items:center;gap:6px;padding:5px 10px 0;overflow:hidden}
+.tabs{height:42px;display:flex;align-items:center;gap:6px;padding:5px 10px 0;overflow:hidden;position:relative;isolation:isolate;background:#eef2f8}
+.tabs::before,.tabs::after{content:"";position:absolute;inset:-30%;z-index:-1;pointer-events:none;opacity:0}
+.tabs::before{background-size:cover;animation:scene-drift 18s ease-in-out infinite alternate}
+.tabs::after{inset:0;background-size:180px 42px;animation:scene-sparkle 5s ease-in-out infinite alternate}
+body[data-theme="sakura"] .tabs::before{opacity:1;background-image:radial-gradient(ellipse at 18% 120%,#ffb8d5aa 0 14%,transparent 15%),radial-gradient(ellipse at 82% -15%,#f4a8d277 0 12%,transparent 13%),linear-gradient(110deg,#fff1f6,#fbd7e8 52%,#fff5fa)}
+body[data-theme="sakura"] .tabs::after{opacity:.8;background-image:radial-gradient(ellipse 4px 7px at 18px 12px,#e77eaeaa 45%,transparent 55%),radial-gradient(ellipse 3px 5px at 102px 30px,#f09bc0bb 45%,transparent 58%),radial-gradient(ellipse 3px 5px at 151px 8px,#db74a188 45%,transparent 58%)}
+body[data-theme="starlight"] .tabs::before{opacity:1;background-image:radial-gradient(ellipse at 78% 130%,#463f8d 0,transparent 48%),linear-gradient(115deg,#10182f,#27375d 56%,#131c38)}
+body[data-theme="starlight"] .tabs::after{opacity:.9;background-image:radial-gradient(1px 1px at 15px 10px,#fff 98%,transparent),radial-gradient(2px 2px at 55px 28px,#b9e8ff 98%,transparent),radial-gradient(1px 1px at 93px 15px,#fff 98%,transparent),radial-gradient(1px 1px at 142px 32px,#fff 98%,transparent)}
+body[data-theme="aurora"] .tabs::before{opacity:1;background-image:radial-gradient(ellipse at 30% 120%,#35d9bd99 0,transparent 52%),radial-gradient(ellipse at 80% -20%,#8556e699 0,transparent 45%),linear-gradient(110deg,#101b38,#15294a 60%,#151b3d)}
+body[data-theme="aurora"] .tabs::after{opacity:.55;background-image:linear-gradient(115deg,transparent 15%,#75ffe255 34%,transparent 54%),linear-gradient(70deg,transparent 40%,#cc7cff44 55%,transparent 72%);background-size:220px 60px;animation:aurora-flow 9s ease-in-out infinite alternate}
+body[data-theme="sunset"] .tabs::before{opacity:1;background-image:radial-gradient(circle at 78% 30%,#fff0b8 0 9px,transparent 10px),linear-gradient(180deg,#fa9c9b 0%,#ffcfaa 58%,#77608c 100%)}
+body[data-theme="sunset"] .tabs::after{opacity:.55;background-image:linear-gradient(165deg,transparent 0 53%,#594b72 54% 66%,transparent 67%),linear-gradient(175deg,transparent 0 67%,#403c65 68% 82%,transparent 83%);background-size:190px 42px}
+body[data-theme="neon"] .tabs::before{opacity:1;background-image:radial-gradient(ellipse at 20% 140%,#ff2aab88 0,transparent 48%),radial-gradient(ellipse at 84% -10%,#24eaff88 0,transparent 46%),linear-gradient(115deg,#15162d,#28214d 52%,#101e35)}
+body[data-theme="neon"] .tabs::after{opacity:.55;background-image:linear-gradient(90deg,transparent 48%,#53e7ff66 49%,transparent 50%),linear-gradient(0deg,transparent 48%,#ff43c866 49%,transparent 50%);background-size:32px 32px}
+@keyframes scene-drift{from{transform:translateX(-2%) scale(1)}to{transform:translateX(2%) scale(1.05)}}
+@keyframes scene-sparkle{from{opacity:.35;transform:translateY(-2px)}to{opacity:.9;transform:translateY(2px)}}
+@keyframes aurora-flow{from{transform:translateX(-7%);opacity:.25}to{transform:translateX(7%);opacity:.75}}
 .tab{height:34px;min-width:100px;max-width:210px;padding:0 10px;border:0;border-radius:9px 9px 0 0;background:#e6eaf1;color:#384455;display:flex;align-items:center;gap:8px;cursor:pointer}
 .tab.active{background:#fff;color:#111827}.tab span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .close{border:0;background:transparent;color:#738095;font-size:17px;cursor:pointer}
@@ -643,7 +783,11 @@ const TOOLBAR_HTML: &str = r#"<!doctype html>
 .nav{width:34px;height:34px;border:0;border-radius:50%;background:#f2f4f8;color:#354052;font-size:17px;cursor:pointer}
 form{display:flex;align-items:center;flex:1;height:36px;border-radius:18px;background:#f2f4f8;padding:0 12px}
 input{width:100%;border:0;outline:0;background:transparent;color:#1d2735;font:14px system-ui}
+select,.update{height:34px;border:1px solid #dfe4ec;border-radius:9px;background:#fff;color:#354052;padding:0 9px;font:12px system-ui}
+.update{background:#3348a5;color:#fff;border:0;cursor:pointer;font-weight:600;white-space:nowrap}
+.status{font-size:11px;color:#718096;white-space:nowrap}
 button:hover{filter:brightness(.94)}
+@media(prefers-reduced-motion:reduce){.tabs::before,.tabs::after{animation:none}}
 </style>
 </head>
 <body>
@@ -654,11 +798,24 @@ button:hover{filter:brightness(.94)}
 <button class="nav" onclick="send({action:'reload'})" title="Reload">↻</button>
 <form id="form"><input id="address" autocomplete="off" spellcheck="false" placeholder="Search or enter address"></form>
 <button class="nav" onclick="send({action:'new_tab'})" title="New tab">＋</button>
+<select id="theme" aria-label="Anime theme">
+<option value="classic">Giao diện gốc</option><option value="sakura">Hoa anh đào</option>
+<option value="starlight">Trời sao</option><option value="aurora">Cực quang</option>
+<option value="sunset">Hoàng hôn</option><option value="neon">Neon anime</option>
+</select>
+<span class="status" id="updateMessage"></span>
+<button class="update" id="updateButton" hidden onclick="send({action:'open_update'})">Cập nhật</button>
 </div>
 <script>
 function send(value){window.ipc.postMessage(JSON.stringify(value))}
 document.getElementById('form').addEventListener('submit',e=>{e.preventDefault();send({action:'navigate',url:document.getElementById('address').value})});
+document.getElementById('theme').addEventListener('change',e=>send({action:'set_theme',theme:e.target.value}));
 window.setBrowserState=state=>{
+ document.body.dataset.theme=state.theme;
+ document.getElementById('theme').value=state.theme;
+ document.getElementById('updateMessage').textContent=state.updateMessage||'';
+ const updateButton=document.getElementById('updateButton');
+ updateButton.hidden=!state.updateAvailable;
  const tabs=document.getElementById('tabs');tabs.replaceChildren();
  for(const item of state.tabs){
   const tab=document.createElement('button');tab.className='tab'+(item.id===state.active_tab?' active':'');
@@ -690,7 +847,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_restorable_url, normalize_address, SavedSession, SavedTab};
+    use super::{
+        is_newer_version, is_restorable_url, is_supported_theme, normalize_address, SavedSession,
+        SavedTab,
+    };
 
     #[test]
     fn keeps_http_urls_and_adds_https_for_domains() {
@@ -731,10 +891,22 @@ mod tests {
                 url: "https://example.com/".to_owned(),
             }],
             active_tab: Some(7),
+            theme: "sakura".to_owned(),
         };
         let encoded = serde_json::to_vec(&session).unwrap();
         let decoded: SavedSession = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.active_tab, Some(7));
         assert_eq!(decoded.tabs[0].url, "https://example.com/");
+        assert_eq!(decoded.theme, "sakura");
+        assert!(is_supported_theme(&decoded.theme));
+        assert!(!is_supported_theme("untrusted-theme"));
+    }
+
+    #[test]
+    fn compares_releases_without_treating_the_current_version_as_an_update() {
+        assert!(is_newer_version("v0.3.0", "0.2.0").unwrap());
+        assert!(!is_newer_version("0.2.0", "0.2.0").unwrap());
+        assert!(!is_newer_version("0.1.9", "0.2.0").unwrap());
+        assert!(is_newer_version("not-a-version", "0.2.0").is_err());
     }
 }
