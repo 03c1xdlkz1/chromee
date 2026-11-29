@@ -1,0 +1,19 @@
+[package]
+name = "chromee"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+winit = "0.30"
+wry = "0.53"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
