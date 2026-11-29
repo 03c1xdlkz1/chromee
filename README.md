@@ -11,9 +11,14 @@ not a reimplementation of Chrome or the Chromium rendering engine.
 - Address bar with URL navigation and web search
 - Back, forward, and reload controls
 - `Ctrl+T`, `Ctrl+W`, and `Ctrl+L` shortcuts (`Command` on macOS)
+- Automatically saves open tabs and restores them on the next launch
 - Memory saver: keeps up to two tabs rendered; older inactive tabs reopen at
   their latest URL when selected. Unsaved page state and back/forward history
   in discarded tabs are not retained.
+
+The saved session stores tab titles and URLs in the operating system's local
+application data directory. It does not save form contents, page memory, or
+per-tab navigation history.
 
 ## Run
 

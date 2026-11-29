@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::{fs, path::PathBuf};
 use url::Url;
 use winit::{
     application::ApplicationHandler,
@@ -39,6 +40,19 @@ struct Tab {
     url: String,
     webview: Option<WebView>,
     last_used: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SavedSession {
+    tabs: Vec<SavedTab>,
+    active_tab: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SavedTab {
+    id: u64,
+    title: String,
+    url: String,
 }
 
 struct Browser {
@@ -149,6 +163,7 @@ impl Browser {
         }
         self.evict_inactive_tabs();
         self.update_toolbar();
+        self.save_session();
     }
 
     fn evict_inactive_tabs(&mut self) {
@@ -197,6 +212,7 @@ impl Browser {
             }
         } else {
             self.update_toolbar();
+            self.save_session();
         }
     }
 
@@ -217,6 +233,7 @@ impl Browser {
             }
         }
         self.update_toolbar();
+        self.save_session();
     }
 
     fn active_tab_mut(&mut self) -> Option<&mut Tab> {
@@ -282,6 +299,69 @@ impl Browser {
                 }
             }
             Err(error) => eprintln!("Could not serialize browser state: {error}"),
+        }
+    }
+
+    fn save_session(&self) {
+        let Some(path) = session_path() else {
+            eprintln!("Could not find a local data directory to save the browser session");
+            return;
+        };
+        let session = SavedSession {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| SavedTab {
+                    id: tab.id,
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                })
+                .collect(),
+            active_tab: self.active_tab,
+        };
+        let result = (|| {
+            let parent = path.parent().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid session path")
+            })?;
+            fs::create_dir_all(parent)?;
+            let contents = serde_json::to_vec_pretty(&session)?;
+            fs::write(path, contents)
+        })();
+        if let Err(error) = result {
+            eprintln!("Could not save browser session: {error}");
+        }
+    }
+
+    fn restore_session(&mut self, session: SavedSession) {
+        self.tabs = session
+            .tabs
+            .into_iter()
+            .filter(|tab| is_restorable_url(&tab.url))
+            .map(|tab| Tab {
+                id: tab.id,
+                title: tab.title,
+                url: tab.url,
+                webview: None,
+                last_used: 0,
+            })
+            .collect();
+        self.next_tab_id = self
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
+        self.active_tab = session
+            .active_tab
+            .filter(|id| self.tabs.iter().any(|tab| tab.id == *id))
+            .or_else(|| self.tabs.first().map(|tab| tab.id));
+
+        if let Some(active_tab) = self.active_tab {
+            self.activate_tab(active_tab);
+        } else {
+            self.create_tab(START_URL);
         }
     }
 
@@ -378,7 +458,11 @@ impl ApplicationHandler<UserEvent> for Browser {
             Ok(toolbar) => {
                 self.window = Some(window);
                 self.toolbar = Some(toolbar);
-                self.create_tab(START_URL);
+                if let Some(session) = load_session() {
+                    self.restore_session(session);
+                } else {
+                    self.create_tab(START_URL);
+                }
             }
             Err(error) => {
                 eprintln!("Could not create browser toolbar: {error}");
@@ -398,6 +482,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                     tab.url = url;
                 }
                 self.update_toolbar();
+                self.save_session();
             }
             UserEvent::PageTitle { id, title } => {
                 if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
@@ -408,6 +493,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                     };
                 }
                 self.update_toolbar();
+                self.save_session();
             }
         }
     }
@@ -419,7 +505,10 @@ impl ApplicationHandler<UserEvent> for Browser {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.save_session();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => self.resize_webviews(size),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -505,6 +594,39 @@ fn normalize_address(input: &str) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
+fn session_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|directory| directory.join("Chromee").join("session.json"))
+}
+
+fn load_session() -> Option<SavedSession> {
+    let path = session_path()?;
+    let contents = match fs::read(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("Could not read saved browser session: {error}");
+            return None;
+        }
+    };
+
+    match serde_json::from_slice(&contents) {
+        Ok(session) => Some(session),
+        Err(error) => {
+            eprintln!("Could not parse saved browser session: {error}");
+            None
+        }
+    }
+}
+
+fn is_restorable_url(address: &str) -> bool {
+    if address == "about:blank" {
+        return true;
+    }
+    Url::parse(address)
+        .map(|url| matches!(url.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
 const TOOLBAR_HTML: &str = r#"<!doctype html>
 <html>
 <head>
@@ -568,7 +690,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_address;
+    use super::{is_restorable_url, normalize_address, SavedSession, SavedTab};
 
     #[test]
     fn keeps_http_urls_and_adds_https_for_domains() {
@@ -593,5 +715,26 @@ mod tests {
             "https://www.google.com/search?q=fast+browser"
         );
         assert!(normalize_address("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn restores_only_web_urls_and_round_trips_saved_tabs() {
+        assert!(is_restorable_url("https://example.com/path"));
+        assert!(is_restorable_url("about:blank"));
+        assert!(!is_restorable_url("javascript:alert(1)"));
+        assert!(!is_restorable_url("file:///private/data"));
+
+        let session = SavedSession {
+            tabs: vec![SavedTab {
+                id: 7,
+                title: "Example".to_owned(),
+                url: "https://example.com/".to_owned(),
+            }],
+            active_tab: Some(7),
+        };
+        let encoded = serde_json::to_vec(&session).unwrap();
+        let decoded: SavedSession = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.active_tab, Some(7));
+        assert_eq!(decoded.tabs[0].url, "https://example.com/");
     }
 }
