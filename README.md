@@ -44,7 +44,8 @@ packages `Chromee-Setup.exe`. Run it from the Actions tab with **Run workflow**,
 then download the `chromee-windows-installer` artifact. The installer expects
 the Microsoft Edge WebView2 Runtime to be present; Windows 11 normally includes
 it. Update checks require an internet connection and query the latest release
-on GitHub without blocking the browser window.
+on GitHub without blocking the browser window. The Windows release starts
+without showing a console window; debug builds keep the console for diagnostics.
 
 This prototype has not been benchmarked against Chrome; page rendering and
 startup performance depend on the platform WebView. Features such as profile
