@@ -16,8 +16,9 @@ not a reimplementation of Chrome or the Chromium rendering engine.
 - Saves the 20 most recent downloads, shows progress and outcome in a toolbar
   panel, previews downloaded GIFs, and lets you open a completed file or the
   downloads folder
-- Dragging a file onto the toolbar opens it in a new tab; pages retain the
-  WebView's native file-drop behavior for uploads such as Facebook posts
+- Dragging a file onto the toolbar shows a drop target and opens it in a new
+  tab; pages retain the WebView's native file-drop behavior for uploads such as
+  Facebook posts
 - A built-in utilities menu with quick Facebook access and optional Vietnamese
   Telex suggestions for `aw`, `ow`, `uw`, and `uow` sequences
 - Checks the latest GitHub release in the background at startup and offers a

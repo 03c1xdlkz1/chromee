@@ -82,6 +82,7 @@ enum UserEvent {
         success: bool,
     },
     DropFiles(Vec<PathBuf>),
+    DragState(bool),
 }
 
 struct Tab {
@@ -149,6 +150,7 @@ struct Browser {
     update_available: bool,
     update_check_started: bool,
     downloads_open: bool,
+    drag_over: bool,
     downloads: Vec<DownloadRecord>,
     bookmarks: Vec<Bookmark>,
     utilities_open: bool,
@@ -172,6 +174,7 @@ impl Browser {
             update_available: false,
             update_check_started: false,
             downloads_open: false,
+            drag_over: false,
             downloads: Vec::new(),
             bookmarks: Vec::new(),
             utilities_open: false,
@@ -575,6 +578,7 @@ impl Browser {
             update_message: self.update_message.clone(),
             update_available: self.update_available,
             downloads_open: self.downloads_open,
+            drag_over: self.drag_over,
             downloads: self
                 .downloads
                 .iter()
@@ -960,19 +964,33 @@ impl ApplicationHandler<UserEvent> for Browser {
         let toolbar_height = (TOOLBAR_HEIGHT as f64 * scale) as u32;
         let proxy = self.proxy.clone();
         let drop_proxy = self.proxy.clone();
+        let drag_proxy = self.proxy.clone();
         let toolbar = WebViewBuilder::new()
             .with_html(TOOLBAR_HTML)
             .with_bounds(toolbar_bounds(size, toolbar_height))
             .with_drag_drop_handler(move |event| match event {
                 wry::DragDropEvent::Drop { paths, .. } => {
+                    if let Err(error) = drag_proxy.send_event(UserEvent::DragState(false)) {
+                        eprintln!("Could not update file-drop state: {error}");
+                    }
                     if let Err(error) = drop_proxy.send_event(UserEvent::DropFiles(paths)) {
                         eprintln!("Could not open dropped files: {error}");
                     }
                     true
                 }
-                wry::DragDropEvent::Enter { .. }
-                | wry::DragDropEvent::Over { .. }
-                | wry::DragDropEvent::Leave => true,
+                wry::DragDropEvent::Enter { .. } => {
+                    if let Err(error) = drag_proxy.send_event(UserEvent::DragState(true)) {
+                        eprintln!("Could not update file-drop state: {error}");
+                    }
+                    true
+                }
+                wry::DragDropEvent::Over { .. } => true,
+                wry::DragDropEvent::Leave => {
+                    if let Err(error) = drag_proxy.send_event(UserEvent::DragState(false)) {
+                        eprintln!("Could not update file-drop state: {error}");
+                    }
+                    true
+                }
                 _ => false,
             })
             .with_ipc_handler(move |request| {
@@ -1037,6 +1055,10 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.record_download_completed(url, path, success)
             }
             UserEvent::DropFiles(paths) => self.open_dropped_files(paths),
+            UserEvent::DragState(drag_over) => {
+                self.drag_over = drag_over;
+                self.update_toolbar();
+            }
         }
     }
 
@@ -1078,6 +1100,7 @@ struct ToolbarState {
     update_message: Option<String>,
     update_available: bool,
     downloads_open: bool,
+    drag_over: bool,
     downloads: Vec<ToolbarDownload>,
     tabs: Vec<ToolbarTab>,
     bookmarks: Vec<ToolbarBookmark>,
@@ -1607,6 +1630,9 @@ select,.update{height:34px;border:1px solid #dfe4ec;border-radius:9px;background
 .utility-note{color:#bbb;font-size:11px;line-height:1.45;padding-top:8px}
 #telexEnabled{width:auto}
 .download-preview{width:42px;height:34px;object-fit:cover;border-radius:5px;background:#343832}
+.drag-overlay{position:absolute;inset:0;z-index:10;display:grid;place-items:center;background:#1a233ddd;color:#fff;pointer-events:none;opacity:1;transition:opacity .15s ease}
+.drag-overlay[hidden]{display:grid;opacity:0;visibility:hidden}
+.drag-message{padding:18px 26px;border:2px dashed #cbd6ff;border-radius:16px;background:#293553;font-size:15px;font-weight:650;box-shadow:0 10px 32px #0005}
 button:hover{filter:brightness(.94)}
 @media(prefers-reduced-motion:reduce){.tabs::before,.tabs::after{animation:none}}
 @media(max-width:760px){.status{display:none}select{max-width:110px}.update{padding:0 7px}}
@@ -1644,6 +1670,7 @@ button:hover{filter:brightness(.94)}
 <div class="downloads-heading"><span>Tải xuống gần đây</span><button class="downloads-folder" onclick="send({action:'open_downloads_folder'})">Mở thư mục tải xuống</button></div>
 <div id="downloadsList"></div>
 </section>
+<div class="drag-overlay" id="dragOverlay" hidden><div class="drag-message">Thả tệp để mở trong tab mới</div></div>
 <script>
 function send(value){window.ipc.postMessage(JSON.stringify(value))}
 document.getElementById('form').addEventListener('submit',e=>{e.preventDefault();send({action:'navigate',url:document.getElementById('address').value})});
@@ -1670,6 +1697,7 @@ window.setBrowserState=state=>{
  const downloadsPanel=document.getElementById('downloadsPanel');
  downloadsPanel.hidden=!state.downloads_open;
  document.getElementById('downloadsToggle').setAttribute('aria-expanded',String(state.downloads_open));
+ document.getElementById('dragOverlay').hidden=!state.drag_over;
  const downloadsList=document.getElementById('downloadsList');downloadsList.replaceChildren();
  if(state.downloads.length===0){
   const empty=document.createElement('div');empty.className='downloads-empty';empty.textContent='Chưa có nội dung tải xuống';downloadsList.append(empty);
