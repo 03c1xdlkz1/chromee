@@ -18,8 +18,9 @@ not a reimplementation of Chrome or the Chromium rendering engine.
 - Dragging a file onto the toolbar shows a drop target and opens it in a new
   tab; pages retain the WebView's native file-drop behavior for uploads such as
   Facebook posts
-- A built-in utilities menu with quick Facebook access and optional Vietnamese
-  Telex suggestions for `aw`, `ow`, `uw`, and `uow` sequences
+- A built-in utilities menu with quick Facebook access and optional automatic
+  Vietnamese Telex conversion for `aw`, `ow`, `uw`, and `uow` sequences
+- A full-screen animated startup scene that smoothly reveals the restored page
 - Checks the latest GitHub release in the background at startup and offers a
   button to open the download page when an update is available
 - Six anime-inspired animated browser themes: original, sakura, starlight,

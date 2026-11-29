@@ -179,6 +179,7 @@ struct Browser {
     downloads: Vec<DownloadRecord>,
     bookmarks: Vec<Bookmark>,
     utilities_open: bool,
+    startup_animation_pending: bool,
     download_ids: Arc<AtomicU64>,
     proxy: EventLoopProxy<UserEvent>,
 }
@@ -204,6 +205,7 @@ impl Browser {
             downloads: Vec::new(),
             bookmarks: Vec::new(),
             utilities_open: false,
+            startup_animation_pending: true,
             download_ids: Arc::new(AtomicU64::new(1)),
             proxy,
         }
@@ -225,23 +227,29 @@ impl Browser {
         self.activate_tab(id);
     }
 
-    fn create_tab_webview(&self, id: u64, url: &str) -> Option<WebView> {
+    fn create_tab_webview(&mut self, id: u64, url: &str) -> Option<WebView> {
         let window = self.window.as_ref()?;
         let size = window.inner_size();
         let scale = window.scale_factor();
         let toolbar_height = self.toolbar_height(scale);
+        let show_startup_animation = self.startup_animation_pending;
         let proxy_for_url = self.proxy.clone();
         let proxy_for_title = self.proxy.clone();
         let proxy_for_download = self.proxy.clone();
         let proxy_for_download_completion = self.proxy.clone();
         let download_ids = Arc::clone(&self.download_ids);
+        let startup_script = if show_startup_animation {
+            STARTUP_ANIMATION_SCRIPT
+        } else {
+            ""
+        };
         let builder = WebViewBuilder::new()
             .with_bounds(page_bounds(size, toolbar_height))
             .with_visible(false)
             .with_url(url)
             .with_initialization_script(format!(
-                "window.__chromeeTelexDefault={};{TELEX_SCRIPT}",
-                self.telex_enabled
+                "window.__chromeeTelexDefault={};{TELEX_SCRIPT}{startup_script}",
+                self.telex_enabled,
             ))
             .with_on_page_load_handler(move |event, page_url| {
                 if matches!(event, PageLoadEvent::Finished) {
@@ -286,9 +294,12 @@ impl Browser {
 
         match builder.build_as_child(window) {
             Ok(webview) => {
+                if show_startup_animation {
+                    self.startup_animation_pending = false;
+                }
                 let script = format!("window.__chromeeSetTelexEnabled?.({});", self.telex_enabled);
                 if let Err(error) = webview.evaluate_script(&script) {
-                    eprintln!("Could not initialize Vietnamese typing suggestions: {error}");
+                    eprintln!("Could not initialize Vietnamese typing conversion: {error}");
                 }
                 Some(webview)
             }
@@ -1607,13 +1618,6 @@ const TELEX_SCRIPT: &str = r#"(()=>{
  if(window.__chromeeTelexInit)return;
  window.__chromeeTelexInit=true;
  let enabled=window.__chromeeTelexDefault!==false;
- let suggestion=null;
- const host=document.createElement('div');
- host.style.cssText='all:initial;position:fixed;z-index:2147483647;right:14px;bottom:14px';
- const shadow=host.attachShadow({mode:'closed'});
- shadow.innerHTML='<style>:host{all:initial}.box{display:flex;align-items:center;gap:8px;padding:9px 11px;border:1px solid #536078;border-radius:10px;background:#1f2937;color:#fff;font:12px system-ui;box-shadow:0 6px 24px #0007}.word{font-weight:650}.choice{border:0;border-radius:6px;padding:6px 9px;background:#e8edff;color:#17233f;font:12px system-ui;cursor:pointer}.keep{background:#374151;color:#fff}</style><div class="box" hidden><span class="word"></span><button class="choice use"></button><button class="choice keep">Giữ nguyên</button></div>';
- const box=shadow.querySelector('.box');
- const setVisible=visible=>{box.hidden=!visible};
  const convert=value=>value.replace(/uow|aw|ow|uw/gi,match=>{
   const c=(letter,lower,upper)=>letter===letter.toUpperCase()?upper:lower;
   const lower=match.toLowerCase();
@@ -1649,47 +1653,50 @@ const TELEX_SCRIPT: &str = r#"(()=>{
   }
   return last?{node:last,offset:last.length}:null;
  };
- const render=(element,word,start,end,converted)=>{
-  suggestion={element,word,start,end,converted};
-  shadow.querySelector('.word').textContent=word+' → '+converted;
-  shadow.querySelector('.use').textContent='Dùng '+converted;
-  setVisible(true);
- };
  const update=event=>{
   const element=event.target;
-  if(!enabled||!editable(element)){setVisible(false);return}
+  if(!enabled||!editable(element))return;
   const cursor=readBeforeCaret(element);
-  if(!cursor){setVisible(false);return}
+  if(!cursor)return;
   const match=cursor.text.match(/[^\s]+$/);
-  if(!match||!/[w]/i.test(match[0])){setVisible(false);return}
+  if(!match||!/[w]/i.test(match[0]))return;
   const converted=convert(match[0]);
-  if(converted===match[0]){setVisible(false);return}
-  render(element,match[0],cursor.start-match[0].length,cursor.end,converted);
- };
- const choose=use=>{
-  if(!suggestion)return;
-  const {element,word,start,end,converted}=suggestion;const replacement=use?converted:word;
+  if(converted===match[0])return;
+  const start=cursor.start-match[0].length;
   if(element instanceof HTMLInputElement||element instanceof HTMLTextAreaElement){
-   element.setRangeText(replacement,start,end,'end');
-   element.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertReplacementText',data:replacement}));
+   element.setRangeText(converted,start,cursor.end,'end');
+   element.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertReplacementText',data:converted}));
   }else{
-   const from=nodeAt(element,start),to=nodeAt(element,end);
+   const from=nodeAt(element,start),to=nodeAt(element,cursor.end);
    if(from&&to){
     const range=document.createRange();range.setStart(from.node,from.offset);range.setEnd(to.node,to.offset);
-    range.deleteContents();const inserted=document.createTextNode(replacement);range.insertNode(inserted);
+    range.deleteContents();const inserted=document.createTextNode(converted);range.insertNode(inserted);
     range.setStartAfter(inserted);range.collapse(true);const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
-    element.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertReplacementText',data:replacement}));
+    element.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertReplacementText',data:converted}));
    }
   }
-  suggestion=null;setVisible(false);
  };
- shadow.querySelector('.use').addEventListener('pointerdown',event=>event.preventDefault());
- shadow.querySelector('.keep').addEventListener('pointerdown',event=>event.preventDefault());
- shadow.querySelector('.use').addEventListener('click',()=>choose(true));
- shadow.querySelector('.keep').addEventListener('click',()=>choose(false));
  document.addEventListener('input',update,true);
- window.__chromeeSetTelexEnabled=value=>{enabled=Boolean(value);if(!enabled){suggestion=null;setVisible(false)}};
- const attach=()=>document.documentElement?.append(host);
+ window.__chromeeSetTelexEnabled=value=>{enabled=Boolean(value)};
+})();"#;
+
+const STARTUP_ANIMATION_SCRIPT: &str = r#"(()=>{
+ const host=document.createElement('div');
+ const shadow=host.attachShadow({mode:'closed'});
+ shadow.innerHTML='<style>:host{all:initial}.scene{position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;overflow:hidden;background:radial-gradient(ellipse at 18% 82%,#55c8d544,transparent 42%),radial-gradient(ellipse at 86% 16%,#c46cff55,transparent 40%),linear-gradient(135deg,#101827,#202e50 52%,#111b30);color:white;font:14px system-ui,-apple-system,sans-serif;opacity:1;transition:opacity .65s cubic-bezier(.22,1,.36,1)}.scene:before,.scene:after{content:"";position:absolute;width:58vmax;height:58vmax;border:1px solid #ffffff18;border-radius:50%;animation:orbit 7s ease-in-out infinite alternate}.scene:after{width:78vmax;height:78vmax;animation-delay:-3.5s}.content{position:relative;display:grid;justify-items:center;gap:14px;animation:arrive .85s cubic-bezier(.16,1,.3,1) both}.mark{width:74px;height:74px;display:grid;place-items:center;border:1px solid #ffffff55;border-radius:24px;background:linear-gradient(145deg,#ffffff33,#ffffff08);box-shadow:0 18px 60px #060b1880;font-size:40px;font-weight:750;backdrop-filter:blur(12px)}.title{font-size:23px;font-weight:650;letter-spacing:.14em}.line{width:110px;height:2px;overflow:hidden;border-radius:2px;background:#ffffff25}.line:after{content:"";display:block;width:45%;height:100%;border-radius:inherit;background:#d7eaff;animation:load .9s ease-in-out infinite alternate}.scene.leaving{opacity:0;pointer-events:none}@keyframes arrive{from{opacity:0;transform:translateY(12px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}@keyframes orbit{from{transform:translate3d(-2%,1%,0) scale(.98)}to{transform:translate3d(2%,-1%,0) scale(1.02)}}@keyframes load{from{transform:translateX(-20%)}to{transform:translateX(145%)}}@media(prefers-reduced-motion:reduce){.content,.scene:before,.scene:after,.line:after{animation:none}.scene{transition:opacity .15s}}</style><div class="scene"><div class="content"><div class="mark">C</div><div class="title">CHROMEE</div><div class="line"></div></div></div>';
+ const scene=shadow.querySelector('.scene');
+ const remove=()=>{scene.classList.add('leaving');setTimeout(()=>host.remove(),700)};
+ const attach=()=>{
+  document.documentElement?.append(host);
+  const started=Date.now();let finished=false;
+  const finish=()=>{
+   if(finished)return;
+   finished=true;
+   setTimeout(remove,Math.max(0,700-(Date.now()-started)));
+  };
+  window.addEventListener('load',finish,{once:true});
+  setTimeout(finish,4000);
+ };
  if(document.documentElement)attach();else document.addEventListener('DOMContentLoaded',attach,{once:true});
 })();"#;
 
@@ -1837,7 +1844,7 @@ button:hover{filter:brightness(.94)}
 </div>
 <section class="utilities-menu" id="utilitiesMenu" hidden>
 <div class="utilities-heading">Tiện ích Chromee</div>
-<label class="utility-row">Gợi ý gõ tiếng Việt Telex<input id="telexEnabled" type="checkbox"></label>
+<label class="utility-row">Tự chuyển Telex aw/ow/uw/uow<input id="telexEnabled" type="checkbox"></label>
 <div class="utility-row"><span>Mở Facebook trong tab mới</span><button class="utility-action" onclick="send({action:'open_facebook'})">Mở</button></div>
 <div class="utility-row"><span>Tải xuống gần đây</span><button class="utility-action" onclick="send({action:'toggle_downloads'})">Mở</button></div>
 <div class="utility-note">Chromee chưa hỗ trợ cài tiện ích Chrome. Để tải GIF lên Facebook, mở thư mục tải xuống rồi kéo tệp vào bài viết.</div>
