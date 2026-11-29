@@ -88,7 +88,7 @@ impl Browser {
             next_tab_id: 1,
             usage_clock: 0,
             modifiers: ModifiersState::empty(),
-            theme: default_theme().to_owned(),
+            theme: default_theme(),
             update_message: Some("Đang kiểm tra cập nhật...".to_owned()),
             update_available: false,
             update_check_started: false,
@@ -374,7 +374,7 @@ impl Browser {
         self.theme = if is_supported_theme(&session.theme) {
             session.theme
         } else {
-            default_theme().to_owned()
+            default_theme()
         };
         self.tabs = session
             .tabs
@@ -632,8 +632,8 @@ struct LatestRelease {
     tag_name: String,
 }
 
-fn default_theme() -> &'static str {
-    "classic"
+fn default_theme() -> String {
+    "classic".to_owned()
 }
 
 fn check_for_update() -> Result<Option<String>, String> {
