@@ -570,7 +570,7 @@ impl Browser {
             eprintln!("Ignoring request to open an incomplete download");
             return;
         }
-        let Some(download_directory) = dirs::download_dir() else {
+        let Some(download_directory) = downloads_directory() else {
             eprintln!("Could not locate the downloads directory");
             return;
         };
@@ -591,10 +591,14 @@ impl Browser {
     }
 
     fn open_downloads_folder(&self) {
-        let Some(path) = dirs::download_dir() else {
+        let Some(path) = downloads_directory() else {
             eprintln!("Could not locate the downloads directory");
             return;
         };
+        if let Err(error) = fs::create_dir_all(&path) {
+            eprintln!("Could not create the downloads directory: {error}");
+            return;
+        }
         if let Err(error) = open::that(path) {
             eprintln!("Could not open the downloads directory: {error}");
         }
@@ -985,6 +989,17 @@ fn downloads_history_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|directory| directory.join("Chromee").join("downloads.json"))
 }
 
+fn downloads_directory() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(PathBuf::from(r"D:\Chromee\file"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dirs::download_dir()
+    }
+}
+
 fn load_downloads() -> Option<Vec<DownloadRecord>> {
     let path = downloads_history_path()?;
     let contents = match fs::read(path) {
@@ -1044,7 +1059,7 @@ fn download_target(
     id: u64,
     suggested_name: Option<&str>,
 ) -> Result<(String, PathBuf), String> {
-    let directory = dirs::download_dir()
+    let directory = downloads_directory()
         .ok_or_else(|| "downloads directory is unavailable".to_owned())?;
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let directory = directory.canonicalize().map_err(|error| error.to_string())?;
@@ -1262,8 +1277,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        download_name, is_newer_version, is_restorable_url, is_supported_theme, normalize_address,
-        DownloadRecord, DownloadStatus, SavedSession, SavedTab,
+        download_name, downloads_directory, is_newer_version, is_restorable_url,
+        is_supported_theme, normalize_address, DownloadRecord, DownloadStatus, SavedSession,
+        SavedTab,
     };
 
     #[test]
@@ -1354,5 +1370,17 @@ mod tests {
         let decoded: DownloadRecord = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.status, DownloadStatus::Complete);
         assert_eq!(decoded.path, record.path);
+    }
+
+    #[test]
+    fn uses_the_configured_download_directory() {
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            downloads_directory(),
+            Some(std::path::PathBuf::from(r"D:\Chromee\file"))
+        );
+
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(downloads_directory(), dirs::download_dir());
     }
 }

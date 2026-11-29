@@ -24,9 +24,9 @@ not a reimplementation of Chrome or the Chromium rendering engine.
 
 The saved session stores tab titles and URLs in the operating system's local
 application data directory. Download history is saved separately in local
-application data; downloaded files are stored in the operating system's
-Downloads directory. The browser does not save form contents, page memory, or
-per-tab navigation history.
+application data; Windows downloads are stored in `D:\Chromee\file`, while
+other platforms use the operating system's Downloads directory. The browser
+does not save form contents, page memory, or per-tab navigation history.
 
 ## Run
 
