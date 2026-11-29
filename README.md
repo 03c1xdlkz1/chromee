@@ -12,6 +12,8 @@ not a reimplementation of Chrome or the Chromium rendering engine.
 - Back, forward, and reload controls
 - `Ctrl+T`, `Ctrl+W`, and `Ctrl+L` shortcuts (`Command` on macOS)
 - Automatically saves open tabs and restores them on the next launch
+- Saves the 20 most recent downloads, shows progress and outcome in a toolbar
+  panel, and lets you open a completed file or the downloads folder
 - Checks the latest GitHub release in the background at startup and offers a
   button to open the download page when an update is available
 - Six anime-inspired animated browser themes: original, sakura, starlight,
@@ -21,7 +23,9 @@ not a reimplementation of Chrome or the Chromium rendering engine.
   in discarded tabs are not retained.
 
 The saved session stores tab titles and URLs in the operating system's local
-application data directory. It does not save form contents, page memory, or
+application data directory. Download history is saved separately in local
+application data; downloaded files are stored in the operating system's
+Downloads directory. The browser does not save form contents, page memory, or
 per-tab navigation history.
 
 ## Run
@@ -49,4 +53,4 @@ without showing a console window; debug builds keep the console for diagnostics.
 
 This prototype has not been benchmarked against Chrome; page rendering and
 startup performance depend on the platform WebView. Features such as profile
-management, downloads, bookmarks, and an extension system are not implemented.
+management, bookmarks, and an extension system are not implemented.

@@ -4,7 +4,16 @@
 )]
 
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, thread, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
 use url::Url;
 use winit::{
     application::ApplicationHandler,
@@ -17,6 +26,8 @@ use winit::{
 use wry::{dpi::Position, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
 const TOOLBAR_HEIGHT: u32 = 96;
+const DOWNLOADS_PANEL_HEIGHT: u32 = 260;
+const MAX_DOWNLOAD_HISTORY: usize = 20;
 const START_URL: &str = "https://www.google.com";
 const MAX_LIVE_TABS: usize = 2;
 const RELEASES_URL: &str = "https://github.com/03c1xdlkz1/chromee/releases/latest";
@@ -35,6 +46,9 @@ enum UiAction {
     Reload,
     OpenUpdate,
     SetTheme { theme: String },
+    ToggleDownloads,
+    OpenDownload { id: u64 },
+    OpenDownloadsFolder,
 }
 
 #[derive(Debug)]
@@ -43,6 +57,17 @@ enum UserEvent {
     PageUrl { id: u64, url: String },
     PageTitle { id: u64, title: String },
     UpdateCheck(Result<Option<String>, String>),
+    DownloadStarted {
+        id: u64,
+        url: String,
+        name: String,
+        path: PathBuf,
+    },
+    DownloadCompleted {
+        url: String,
+        path: Option<PathBuf>,
+        success: bool,
+    },
 }
 
 struct Tab {
@@ -68,6 +93,24 @@ struct SavedTab {
     url: String,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+struct DownloadRecord {
+    id: u64,
+    name: String,
+    path: PathBuf,
+    #[serde(skip)]
+    url: String,
+    status: DownloadStatus,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum DownloadStatus {
+    InProgress,
+    Complete,
+    Failed,
+}
+
 struct Browser {
     window: Option<Window>,
     toolbar: Option<WebView>,
@@ -80,6 +123,9 @@ struct Browser {
     update_message: Option<String>,
     update_available: bool,
     update_check_started: bool,
+    downloads_open: bool,
+    downloads: Vec<DownloadRecord>,
+    download_ids: Arc<AtomicU64>,
     proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -97,6 +143,9 @@ impl Browser {
             update_message: Some("Đang kiểm tra cập nhật...".to_owned()),
             update_available: false,
             update_check_started: false,
+            downloads_open: false,
+            downloads: Vec::new(),
+            download_ids: Arc::new(AtomicU64::new(1)),
             proxy,
         }
     }
@@ -121,9 +170,12 @@ impl Browser {
         let window = self.window.as_ref()?;
         let size = window.inner_size();
         let scale = window.scale_factor();
-        let toolbar_height = (TOOLBAR_HEIGHT as f64 * scale) as u32;
+        let toolbar_height = self.toolbar_height(scale);
         let proxy_for_url = self.proxy.clone();
         let proxy_for_title = self.proxy.clone();
+        let proxy_for_download = self.proxy.clone();
+        let proxy_for_download_completion = self.proxy.clone();
+        let download_ids = Arc::clone(&self.download_ids);
         let builder = WebViewBuilder::new()
             .with_bounds(page_bounds(size, toolbar_height))
             .with_visible(false)
@@ -135,6 +187,38 @@ impl Browser {
             })
             .with_document_title_changed_handler(move |title| {
                 let _ = proxy_for_title.send_event(UserEvent::PageTitle { id, title });
+            })
+            .with_download_started_handler(move |url, path| {
+                let download_id = download_ids.fetch_add(1, Ordering::Relaxed);
+                let suggested_name = path.file_name().and_then(|name| name.to_str());
+                match download_target(&url, download_id, suggested_name) {
+                    Ok((name, target)) => {
+                        *path = target.clone();
+                        match proxy_for_download.send_event(UserEvent::DownloadStarted {
+                            id: download_id,
+                            url,
+                            name,
+                            path: target,
+                        }) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                eprintln!("Could not record browser download: {error}");
+                                false
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Could not prepare browser download: {error}");
+                        false
+                    }
+                }
+            })
+            .with_download_completed_handler(move |url, path, success| {
+                if let Err(error) = proxy_for_download_completion.send_event(
+                    UserEvent::DownloadCompleted { url, path, success },
+                ) {
+                    eprintln!("Could not record browser download completion: {error}");
+                }
             });
 
         match builder.build_as_child(window) {
@@ -288,6 +372,15 @@ impl Browser {
                     eprintln!("Ignoring unsupported browser theme");
                 }
             }
+            UiAction::ToggleDownloads => {
+                self.downloads_open = !self.downloads_open;
+                if let Some(window) = self.window.as_ref() {
+                    self.resize_webviews(window.inner_size());
+                }
+                self.update_toolbar();
+            }
+            UiAction::OpenDownload { id } => self.open_download(id),
+            UiAction::OpenDownloadsFolder => self.open_downloads_folder(),
             UiAction::Reload => {
                 if let Some(tab) = self.active_tab_mut() {
                     if let Some(webview) = tab.webview.as_ref() {
@@ -323,6 +416,20 @@ impl Browser {
             theme: self.theme.clone(),
             update_message: self.update_message.clone(),
             update_available: self.update_available,
+            downloads_open: self.downloads_open,
+            downloads: self
+                .downloads
+                .iter()
+                .map(|download| ToolbarDownload {
+                    id: download.id,
+                    name: download.name.clone(),
+                    status: match download.status {
+                        DownloadStatus::InProgress => "in_progress",
+                        DownloadStatus::Complete => "complete",
+                        DownloadStatus::Failed => "failed",
+                    },
+                })
+                .collect(),
             tabs: self
                 .tabs
                 .iter()
@@ -373,6 +480,134 @@ impl Browser {
         if let Err(error) = result {
             eprintln!("Could not save browser session: {error}");
         }
+    }
+
+    fn save_downloads(&self) {
+        let Some(path) = downloads_history_path() else {
+            eprintln!("Could not find a local data directory to save download history");
+            return;
+        };
+        let result = (|| {
+            let parent = path.parent().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid downloads path")
+            })?;
+            fs::create_dir_all(parent)?;
+            let contents = serde_json::to_vec_pretty(&self.downloads)?;
+            fs::write(path, contents)
+        })();
+        if let Err(error) = result {
+            eprintln!("Could not save download history: {error}");
+        }
+    }
+
+    fn restore_downloads(&mut self) {
+        let Some(downloads) = load_downloads() else {
+            return;
+        };
+        let max_id = downloads.iter().map(|download| download.id).max().unwrap_or(0);
+        self.download_ids
+            .store(max_id.saturating_add(1).max(1), Ordering::Relaxed);
+        self.downloads = downloads
+            .into_iter()
+            .map(|mut download| {
+                if download.status == DownloadStatus::InProgress {
+                    download.status = DownloadStatus::Failed;
+                }
+                download
+            })
+            .take(MAX_DOWNLOAD_HISTORY)
+            .collect();
+        self.save_downloads();
+    }
+
+    fn record_download_started(&mut self, id: u64, url: String, name: String, path: PathBuf) {
+        self.downloads.insert(
+            0,
+            DownloadRecord {
+                id,
+                name,
+                path,
+                url,
+                status: DownloadStatus::InProgress,
+            },
+        );
+        self.downloads.truncate(MAX_DOWNLOAD_HISTORY);
+        self.save_downloads();
+        self.update_toolbar();
+    }
+
+    fn record_download_completed(&mut self, url: String, path: Option<PathBuf>, success: bool) {
+        let download = self.downloads.iter_mut().find(|download| {
+            download.status == DownloadStatus::InProgress
+                && (path.as_ref().is_some_and(|path| path == &download.path)
+                    || download.url == url)
+        });
+        let Some(download) = download else {
+            eprintln!("Could not match completed download to its history entry");
+            return;
+        };
+        if let Some(path) = path {
+            download.path = path.clone();
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                download.name = name.to_owned();
+            }
+        }
+        download.status = if success {
+            DownloadStatus::Complete
+        } else {
+            DownloadStatus::Failed
+        };
+        self.save_downloads();
+        self.update_toolbar();
+    }
+
+    fn open_download(&self, id: u64) {
+        let Some(download) = self.downloads.iter().find(|download| download.id == id) else {
+            eprintln!("Ignoring request to open an unknown download");
+            return;
+        };
+        if download.status != DownloadStatus::Complete {
+            eprintln!("Ignoring request to open an incomplete download");
+            return;
+        }
+        let Some(download_directory) = dirs::download_dir() else {
+            eprintln!("Could not locate the downloads directory");
+            return;
+        };
+        let result = (|| {
+            let root = download_directory.canonicalize()?;
+            let file = download.path.canonicalize()?;
+            if file.parent() != Some(root.as_path()) || !file.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "download is not a file directly inside the downloads directory",
+                ));
+            }
+            open::that(file)
+        })();
+        if let Err(error) = result {
+            eprintln!("Could not open downloaded file: {error}");
+        }
+    }
+
+    fn open_downloads_folder(&self) {
+        let Some(path) = dirs::download_dir() else {
+            eprintln!("Could not locate the downloads directory");
+            return;
+        };
+        if let Err(error) = open::that(path) {
+            eprintln!("Could not open the downloads directory: {error}");
+        }
+    }
+
+    fn toolbar_height(&self, scale: f64) -> u32 {
+        let logical_height = TOOLBAR_HEIGHT
+            + if self.downloads_open {
+                DOWNLOADS_PANEL_HEIGHT
+            } else {
+                0
+            };
+        (logical_height as f64 * scale) as u32
     }
 
     fn restore_session(&mut self, session: SavedSession) {
@@ -452,7 +687,7 @@ impl Browser {
         let Some(window) = self.window.as_ref() else {
             return;
         };
-        let toolbar_height = (TOOLBAR_HEIGHT as f64 * window.scale_factor()) as u32;
+        let toolbar_height = self.toolbar_height(window.scale_factor());
         if let Some(toolbar) = self.toolbar.as_ref() {
             if let Err(error) = toolbar.set_bounds(toolbar_bounds(size, toolbar_height)) {
                 eprintln!("Could not resize browser toolbar: {error}");
@@ -542,6 +777,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.window = Some(window);
                 self.toolbar = Some(toolbar);
                 self.start_update_check();
+                self.restore_downloads();
                 if let Some(session) = load_session() {
                     self.restore_session(session);
                 } else {
@@ -580,6 +816,15 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.save_session();
             }
             UserEvent::UpdateCheck(result) => self.handle_update_result(result),
+            UserEvent::DownloadStarted {
+                id,
+                url,
+                name,
+                path,
+            } => self.record_download_started(id, url, name, path),
+            UserEvent::DownloadCompleted { url, path, success } => {
+                self.record_download_completed(url, path, success)
+            }
         }
     }
 
@@ -617,7 +862,16 @@ struct ToolbarState {
     theme: String,
     update_message: Option<String>,
     update_available: bool,
+    downloads_open: bool,
+    downloads: Vec<ToolbarDownload>,
     tabs: Vec<ToolbarTab>,
+}
+
+#[derive(Serialize)]
+struct ToolbarDownload {
+    id: u64,
+    name: String,
+    status: &'static str,
 }
 
 #[derive(Serialize)]
@@ -727,6 +981,123 @@ fn session_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|directory| directory.join("Chromee").join("session.json"))
 }
 
+fn downloads_history_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|directory| directory.join("Chromee").join("downloads.json"))
+}
+
+fn load_downloads() -> Option<Vec<DownloadRecord>> {
+    let path = downloads_history_path()?;
+    let contents = match fs::read(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("Could not read download history: {error}");
+            return None;
+        }
+    };
+    match serde_json::from_slice(&contents) {
+        Ok(downloads) => Some(downloads),
+        Err(error) => {
+            eprintln!("Could not parse download history: {error}");
+            None
+        }
+    }
+}
+
+fn download_name(url: &str, id: u64, suggested_name: Option<&str>) -> String {
+    let filename = suggested_name
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            Url::parse(url)
+                .ok()
+                .and_then(|url| {
+                    url.path_segments()
+                        .and_then(|mut segments| segments.next_back())
+                        .map(str::to_owned)
+                })
+        })
+        .unwrap_or_default();
+    let mut sanitized = filename
+        .chars()
+        .map(|character| {
+            if character.is_control() || "<>:\"/\\|?*".contains(character) {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    while sanitized.len() > 180 {
+        sanitized.pop();
+    }
+    let sanitized = sanitized.trim_matches(&[' ', '.'][..]);
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        format!("download-{id}")
+    } else {
+        sanitized.to_owned()
+    }
+}
+
+fn download_target(
+    url: &str,
+    id: u64,
+    suggested_name: Option<&str>,
+) -> Result<(String, PathBuf), String> {
+    let directory = dirs::download_dir()
+        .ok_or_else(|| "downloads directory is unavailable".to_owned())?;
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let directory = directory.canonicalize().map_err(|error| error.to_string())?;
+    let original_name = download_name(url, id, suggested_name);
+    let (stem, extension) = {
+        let filename = Path::new(&original_name);
+        (
+            filename
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("download"),
+            filename.extension().and_then(|extension| extension.to_str()),
+        )
+    };
+    let reserved_windows_name = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
+            | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4"
+            | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    let (stem, safe_original_name) = if reserved_windows_name {
+        (
+            format!("_{stem}"),
+            extension.map_or_else(
+                || format!("_{stem}"),
+                |extension| format!("_{stem}.{extension}"),
+            ),
+        )
+    } else {
+        (stem.to_owned(), original_name.clone())
+    };
+    let mut suffix = 0_u64;
+    loop {
+        let name = match (suffix, extension) {
+            (0, _) => safe_original_name.clone(),
+            (_, Some(extension)) => format!("{stem} ({suffix}).{extension}"),
+            (_, None) => format!("{stem} ({suffix})"),
+        };
+        let target = directory.join(&name);
+        match fs::symlink_metadata(&target) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((name, target));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        suffix = suffix.saturating_add(1);
+        if suffix == u64::MAX {
+            return Err("could not find an unused download filename".to_owned());
+        }
+    }
+}
+
 fn load_session() -> Option<SavedSession> {
     let path = session_path()?;
     let contents = match fs::read(path) {
@@ -791,8 +1162,21 @@ input{width:100%;border:0;outline:0;background:transparent;color:#1d2735;font:14
 select,.update{height:34px;border:1px solid #dfe4ec;border-radius:9px;background:#fff;color:#354052;padding:0 9px;font:12px system-ui}
 .update{background:#3348a5;color:#fff;border:0;cursor:pointer;font-weight:600;white-space:nowrap}
 .status{font-size:11px;color:#718096;white-space:nowrap}
+.downloads-toggle{width:36px;height:34px;border:1px solid #dfe4ec;border-radius:9px;background:#fff;color:#354052;font-size:17px;cursor:pointer}
+.downloads-panel{height:260px;padding:12px 16px;background:#20231f;color:#f5f5f2;overflow:auto}
+.downloads-panel[hidden]{display:none}
+.downloads-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-size:14px;font-weight:650}
+.downloads-folder{border:0;background:transparent;color:#a8c7fa;font:12px system-ui;cursor:pointer}
+.download-row{min-height:44px;display:flex;align-items:center;gap:12px;padding:6px 4px;border-top:1px solid #383b37}
+.download-icon{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:#343832;color:#d9e2d4}
+.download-details{min-width:0;flex:1}
+.download-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.download-status{color:#afb5ac;font-size:11px}
+.download-open{border:0;border-radius:7px;background:#3a4237;color:#e8f0e2;padding:6px 10px;cursor:pointer}
+.downloads-empty{padding:18px 4px;color:#afb5ac;text-align:center}
 button:hover{filter:brightness(.94)}
 @media(prefers-reduced-motion:reduce){.tabs::before,.tabs::after{animation:none}}
+@media(max-width:760px){.status{display:none}select{max-width:110px}.update{padding:0 7px}}
 </style>
 </head>
 <body>
@@ -810,7 +1194,12 @@ button:hover{filter:brightness(.94)}
 </select>
 <span class="status" id="updateMessage"></span>
 <button class="update" id="updateButton" hidden onclick="send({action:'open_update'})">Cập nhật</button>
+<button class="downloads-toggle" id="downloadsToggle" onclick="send({action:'toggle_downloads'})" title="Tải xuống gần đây" aria-label="Tải xuống gần đây">↓</button>
 </div>
+<section class="downloads-panel" id="downloadsPanel" hidden>
+<div class="downloads-heading"><span>Tải xuống gần đây</span><button class="downloads-folder" onclick="send({action:'open_downloads_folder'})">Mở thư mục tải xuống</button></div>
+<div id="downloadsList"></div>
+</section>
 <script>
 function send(value){window.ipc.postMessage(JSON.stringify(value))}
 document.getElementById('form').addEventListener('submit',e=>{e.preventDefault();send({action:'navigate',url:document.getElementById('address').value})});
@@ -821,6 +1210,26 @@ window.setBrowserState=state=>{
  document.getElementById('updateMessage').textContent=state.updateMessage||'';
  const updateButton=document.getElementById('updateButton');
  updateButton.hidden=!state.updateAvailable;
+ const downloadsPanel=document.getElementById('downloadsPanel');
+ downloadsPanel.hidden=!state.downloads_open;
+ document.getElementById('downloadsToggle').setAttribute('aria-expanded',String(state.downloads_open));
+ const downloadsList=document.getElementById('downloadsList');downloadsList.replaceChildren();
+ if(state.downloads.length===0){
+  const empty=document.createElement('div');empty.className='downloads-empty';empty.textContent='Chưa có nội dung tải xuống';downloadsList.append(empty);
+ }else for(const item of state.downloads){
+  const row=document.createElement('div');row.className='download-row';
+  const icon=document.createElement('span');icon.className='download-icon';icon.textContent='↓';
+  const details=document.createElement('div');details.className='download-details';
+  const name=document.createElement('div');name.className='download-name';name.textContent=item.name;
+  const status=document.createElement('div');status.className='download-status';
+  status.textContent=item.status==='complete'?'Đã tải xuống':item.status==='in_progress'?'Đang tải xuống':'Tải xuống không thành công';
+  details.append(name,status);row.append(icon,details);
+  if(item.status==='complete'){
+   const open=document.createElement('button');open.className='download-open';open.textContent='Mở';
+   open.onclick=()=>send({action:'open_download',id:item.id});row.append(open);
+  }
+  downloadsList.append(row);
+ }
  const tabs=document.getElementById('tabs');tabs.replaceChildren();
  for(const item of state.tabs){
   const tab=document.createElement('button');tab.className='tab'+(item.id===state.active_tab?' active':'');
@@ -853,8 +1262,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_newer_version, is_restorable_url, is_supported_theme, normalize_address, SavedSession,
-        SavedTab,
+        download_name, is_newer_version, is_restorable_url, is_supported_theme, normalize_address,
+        DownloadRecord, DownloadStatus, SavedSession, SavedTab,
     };
 
     #[test]
@@ -913,5 +1322,37 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "0.2.0").unwrap());
         assert!(!is_newer_version("0.1.9", "0.2.0").unwrap());
         assert!(is_newer_version("not-a-version", "0.2.0").is_err());
+    }
+
+    #[test]
+    fn creates_safe_names_for_recent_downloads() {
+        assert_eq!(
+            download_name("https://example.com/files/report.pdf", 4, None),
+            "report.pdf"
+        );
+        assert_eq!(
+            download_name("https://example.com/files/", 4, None),
+            "download-4"
+        );
+        assert_eq!(
+            download_name("https://example.com/download", 4, Some("server-name.zip")),
+            "server-name.zip"
+        );
+        assert_eq!(
+            download_name("https://example.com/files/a%3Ab.txt", 4, None),
+            "a%3Ab.txt"
+        );
+
+        let record = DownloadRecord {
+            id: 4,
+            name: "report.pdf".to_owned(),
+            path: "downloads/report.pdf".into(),
+            url: "https://example.com/files/report.pdf".to_owned(),
+            status: DownloadStatus::Complete,
+        };
+        let encoded = serde_json::to_vec(&record).unwrap();
+        let decoded: DownloadRecord = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.status, DownloadStatus::Complete);
+        assert_eq!(decoded.path, record.path);
     }
 }
