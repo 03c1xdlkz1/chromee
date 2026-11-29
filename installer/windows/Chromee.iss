@@ -3,7 +3,6 @@
 #endif
 
 #define AppName "Chromee"
-#define AppExe "{#SourcePath}\..\..\target\release\chromee.exe"
 
 [Setup]
 AppId={{61A52DEB-F707-4EAE-B14B-13D1831CFB45}
@@ -13,7 +12,7 @@ AppPublisher=Chromee
 DefaultDirName={localappdata}\Programs\Chromee
 DefaultGroupName=Chromee
 UninstallDisplayIcon={app}\chromee.exe
-OutputDir={#SourcePath}\..\..\dist
+OutputDir=..\..\dist
 OutputBaseFilename=Chromee-Setup
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
@@ -23,7 +22,7 @@ Compression=lzma2
 SolidCompression=yes
 
 [Files]
-Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\release\chromee.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Chromee"; Filename: "{app}\chromee.exe"
