@@ -13,9 +13,8 @@ not a reimplementation of Chrome or the Chromium rendering engine.
 - `Ctrl+T`, `Ctrl+W`, and `Ctrl+L` shortcuts (`Command` on macOS)
 - Automatically saves open tabs and restores them on the next launch
 - A persistent bookmarks bar for saving and reopening pages
-- Saves the 20 most recent downloads, shows progress and outcome in a toolbar
-  panel, previews downloaded GIFs, and lets you open a completed file or the
-  downloads folder
+- Saves the 20 most recent downloads in a compact, right-aligned popup, previews
+  downloaded GIFs, and lets you open a completed file or the downloads folder
 - Dragging a file onto the toolbar shows a drop target and opens it in a new
   tab; pages retain the WebView's native file-drop behavior for uploads such as
   Facebook posts
@@ -54,8 +53,9 @@ The `Windows installer` GitHub Actions workflow builds the 64-bit release and
 packages `Chromee-Setup.exe`. Run it from the Actions tab with **Run workflow**,
 then download the `chromee-windows-installer` artifact. The installer expects
 the Microsoft Edge WebView2 Runtime to be present; Windows 11 normally includes
-it. Update checks require an internet connection and query the latest release
-on GitHub without blocking the browser window. The Windows release starts
+it. The app and installer use the Chromee logo icon. Update checks require an
+internet connection and query the latest release on GitHub without blocking the
+browser window. The Windows release starts
 without showing a console window; debug builds keep the console for diagnostics.
 
 This prototype has not been benchmarked against Chrome; page rendering and

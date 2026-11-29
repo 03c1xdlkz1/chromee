@@ -26,8 +26,10 @@ use winit::{
 use wry::{dpi::Position, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
 const TOOLBAR_HEIGHT: u32 = 124;
-const DOWNLOADS_PANEL_HEIGHT: u32 = 260;
 const UTILITIES_PANEL_EXTRA_HEIGHT: u32 = 170;
+const DOWNLOADS_PANEL_WIDTH: u32 = 360;
+const DOWNLOADS_PANEL_MAX_HEIGHT: u32 = 430;
+const DOWNLOADS_PANEL_TOP: u32 = TOOLBAR_HEIGHT - 28;
 const MAX_DOWNLOAD_HISTORY: usize = 20;
 const MAX_GIF_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GIF_PREVIEWS: usize = 3;
@@ -56,6 +58,24 @@ enum UiAction {
     ToggleUtilities,
     SetTelex { enabled: bool },
     OpenFacebook,
+}
+
+fn download_panel_bounds(size: PhysicalSize<u32>, scale: f64) -> Rect {
+    let margin = (12.0 * scale).round() as u32;
+    let top = (DOWNLOADS_PANEL_TOP as f64 * scale).round() as u32;
+    let width = ((DOWNLOADS_PANEL_WIDTH as f64 * scale).round() as u32)
+        .min(size.width.saturating_sub(margin.saturating_mul(2)))
+        .max(1);
+    let height = ((DOWNLOADS_PANEL_MAX_HEIGHT as f64 * scale).round() as u32)
+        .min(size.height.saturating_sub(top.saturating_add(margin)))
+        .max(1);
+    Rect {
+        position: Position::Physical(PhysicalPosition::new(
+            size.width.saturating_sub(width.saturating_add(margin)) as i32,
+            top as i32,
+        )),
+        size: PhysicalSize::new(width, height).into(),
+    }
 }
 
 #[derive(Debug)]
@@ -92,7 +112,6 @@ struct Tab {
     webview: Option<WebView>,
     last_used: u64,
 }
-
 #[derive(Debug, Deserialize, Serialize)]
 struct SavedSession {
     tabs: Vec<SavedTab>,
@@ -101,6 +120,11 @@ struct SavedSession {
     theme: String,
     #[serde(default = "default_telex_enabled")]
     telex_enabled: bool,
+}
+
+#[derive(Serialize)]
+struct DownloadsPanelState {
+    downloads: Vec<ToolbarDownload>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -139,6 +163,7 @@ enum DownloadStatus {
 struct Browser {
     window: Option<Window>,
     toolbar: Option<WebView>,
+    download_panel: Option<WebView>,
     tabs: Vec<Tab>,
     active_tab: Option<u64>,
     next_tab_id: u64,
@@ -163,6 +188,7 @@ impl Browser {
         Self {
             window: None,
             toolbar: None,
+            download_panel: None,
             tabs: Vec::new(),
             active_tab: None,
             next_tab_id: 1,
@@ -273,6 +299,95 @@ impl Browser {
         }
     }
 
+    fn create_download_panel(&self) -> Option<WebView> {
+        let window = self.window.as_ref()?;
+        let proxy = self.proxy.clone();
+        let drop_proxy = self.proxy.clone();
+        let builder = WebViewBuilder::new()
+            .with_html(DOWNLOADS_PANEL_HTML)
+            .with_bounds(download_panel_bounds(
+                window.inner_size(),
+                window.scale_factor(),
+            ))
+            .with_visible(false)
+            .with_transparent(true)
+            .with_drag_drop_handler(move |event| match event {
+                wry::DragDropEvent::Drop { paths, .. } => {
+                    if let Err(error) = drop_proxy.send_event(UserEvent::DropFiles(paths)) {
+                        eprintln!("Could not open dropped files: {error}");
+                    }
+                    true
+                }
+                wry::DragDropEvent::Enter { .. }
+                | wry::DragDropEvent::Over { .. }
+                | wry::DragDropEvent::Leave => true,
+                _ => false,
+            })
+            .with_ipc_handler(move |request| {
+                if let Err(error) = proxy.send_event(UserEvent::Ui(request.body().clone())) {
+                    eprintln!("Could not dispatch downloads action: {error}");
+                }
+            });
+
+        match builder.build_as_child(window) {
+            Ok(webview) => Some(webview),
+            Err(error) => {
+                eprintln!("Could not create downloads panel: {error}");
+                None
+            }
+        }
+    }
+
+    fn show_download_panel(&mut self) {
+        if self.download_panel.is_none() {
+            self.download_panel = self.create_download_panel();
+        }
+        if let (Some(panel), Some(window)) = (self.download_panel.as_ref(), self.window.as_ref()) {
+            if let Err(error) = panel.set_bounds(download_panel_bounds(
+                window.inner_size(),
+                window.scale_factor(),
+            )) {
+                eprintln!("Could not position downloads panel: {error}");
+            }
+            if let Err(error) = panel.set_visible(true) {
+                eprintln!("Could not show downloads panel: {error}");
+            }
+        }
+        self.update_download_panel();
+    }
+
+    fn update_download_panel(&self) {
+        let Some(panel) = self.download_panel.as_ref() else {
+            return;
+        };
+        let state = DownloadsPanelState {
+            downloads: self
+                .downloads
+                .iter()
+                .map(|download| ToolbarDownload {
+                    id: download.id,
+                    name: download.name.clone(),
+                    preview: download.preview.clone(),
+                    status: match download.status {
+                        DownloadStatus::InProgress => "in_progress",
+                        DownloadStatus::Complete => "complete",
+                        DownloadStatus::Failed => "failed",
+                    },
+                })
+                .collect(),
+        };
+        match serde_json::to_string(&state) {
+            Ok(json) => {
+                if let Err(error) =
+                    panel.evaluate_script(&format!("window.setDownloadsState({json});"))
+                {
+                    eprintln!("Could not update downloads panel: {error}");
+                }
+            }
+            Err(error) => eprintln!("Could not serialize downloads panel state: {error}"),
+        }
+    }
+
     fn activate_tab(&mut self, id: u64) {
         if !self.tabs.iter().any(|tab| tab.id == id) {
             return;
@@ -282,6 +397,8 @@ impl Browser {
             .iter()
             .find(|tab| tab.id == id)
             .is_some_and(|tab| tab.webview.is_none());
+        let recreate_download_panel =
+            self.downloads_open && (needs_webview || self.active_tab != Some(id));
         if needs_webview {
             let url = self
                 .tabs
@@ -312,6 +429,12 @@ impl Browser {
         self.evict_inactive_tabs();
         self.update_toolbar();
         self.save_session();
+        if self.downloads_open {
+            if recreate_download_panel {
+                self.download_panel = None;
+            }
+            self.show_download_panel();
+        }
     }
 
     fn evict_inactive_tabs(&mut self) {
@@ -425,10 +548,14 @@ impl Browser {
                         download.preview = None;
                     }
                 }
-                if let Some(window) = self.window.as_ref() {
-                    self.resize_webviews(window.inner_size());
-                }
                 self.update_toolbar();
+                if self.downloads_open {
+                    self.show_download_panel();
+                } else if let Some(panel) = self.download_panel.as_ref() {
+                    if let Err(error) = panel.set_visible(false) {
+                        eprintln!("Could not hide downloads panel: {error}");
+                    }
+                }
             }
             UiAction::OpenDownload { id } => self.open_download(id),
             UiAction::OpenDownloadsFolder => self.open_downloads_folder(),
@@ -437,6 +564,7 @@ impl Browser {
                 self.utilities_open = !self.utilities_open;
                 if self.utilities_open && self.downloads_open {
                     self.downloads_open = false;
+                    self.hide_download_panel();
                     for download in &mut self.downloads {
                         download.preview = None;
                     }
@@ -579,20 +707,6 @@ impl Browser {
             update_available: self.update_available,
             downloads_open: self.downloads_open,
             drag_over: self.drag_over,
-            downloads: self
-                .downloads
-                .iter()
-                .map(|download| ToolbarDownload {
-                    id: download.id,
-                    name: download.name.clone(),
-                    preview: download.preview.clone(),
-                    status: match download.status {
-                        DownloadStatus::InProgress => "in_progress",
-                        DownloadStatus::Complete => "complete",
-                        DownloadStatus::Failed => "failed",
-                    },
-                })
-                .collect(),
             tabs: self
                 .tabs
                 .iter()
@@ -612,6 +726,7 @@ impl Browser {
             }
             Err(error) => eprintln!("Could not serialize browser state: {error}"),
         }
+        self.update_download_panel();
     }
 
     fn save_session(&self) {
@@ -795,13 +910,16 @@ impl Browser {
         }
     }
 
+    fn hide_download_panel(&self) {
+        if let Some(panel) = self.download_panel.as_ref() {
+            if let Err(error) = panel.set_visible(false) {
+                eprintln!("Could not hide downloads panel: {error}");
+            }
+        }
+    }
+
     fn toolbar_height(&self, scale: f64) -> u32 {
         let logical_height = TOOLBAR_HEIGHT
-            + if self.downloads_open {
-                DOWNLOADS_PANEL_HEIGHT
-            } else {
-                0
-            }
             + if self.utilities_open {
                 UTILITIES_PANEL_EXTRA_HEIGHT
             } else {
@@ -899,6 +1017,13 @@ impl Browser {
             if let Some(webview) = &tab.webview {
                 if let Err(error) = webview.set_bounds(bounds) {
                     eprintln!("Could not resize browser tab: {error}");
+                }
+            }
+            if let Some(panel) = self.download_panel.as_ref() {
+                if let Err(error) =
+                    panel.set_bounds(download_panel_bounds(size, window.scale_factor()))
+                {
+                    eprintln!("Could not resize downloads panel: {error}");
                 }
             }
         }
@@ -1101,7 +1226,6 @@ struct ToolbarState {
     update_available: bool,
     downloads_open: bool,
     drag_over: bool,
-    downloads: Vec<ToolbarDownload>,
     tabs: Vec<ToolbarTab>,
     bookmarks: Vec<ToolbarBookmark>,
 }
@@ -1569,6 +1693,69 @@ const TELEX_SCRIPT: &str = r#"(()=>{
  if(document.documentElement)attach();else document.addEventListener('DOMContentLoaded',attach,{once:true});
 })();"#;
 
+const DOWNLOADS_PANEL_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent;font:13px system-ui,-apple-system,sans-serif}
+.panel{height:100%;display:flex;flex-direction:column;overflow:hidden;border:1px solid #48433f;border-radius:12px;background:#24211f;color:#f5f2ef;box-shadow:0 6px 24px #0007}
+.heading{height:48px;flex:none;display:flex;align-items:center;justify-content:space-between;padding:0 14px;border-bottom:1px solid #403c38;font-size:14px;font-weight:650}
+.heading-actions{display:flex;align-items:center;gap:8px}
+.folder,.close,.open{border:0;cursor:pointer}
+.folder{background:transparent;color:#c5d5ff;font:12px system-ui;white-space:nowrap}
+.close{width:28px;height:28px;border-radius:50%;background:transparent;color:#d4d0cd;font-size:20px}
+.list{flex:1;min-height:0;overflow-y:auto;padding:2px 0}
+.row{min-height:58px;display:flex;align-items:center;gap:12px;padding:7px 12px;border-bottom:1px solid #383431}
+.row:hover{background:#393532}
+.icon{width:42px;height:42px;flex:none;display:grid;place-items:center;border-radius:6px;background:#34312e;color:#d9e2d4}
+.preview{width:42px;height:42px;flex:none;object-fit:cover;border-radius:6px;background:#34312e}
+.details{min-width:0;flex:1}
+.name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.status{margin-top:2px;color:#b9b4af;font-size:11px}
+.open{flex:none;padding:7px 11px;border-radius:7px;background:#3d453b;color:#f5f7f2;font:12px system-ui}
+.empty{padding:28px 14px;color:#b9b4af;text-align:center}
+.footer{height:44px;flex:none;display:flex;align-items:center;padding:0 14px;border-top:1px solid #403c38}
+.footer button{border:0;background:transparent;color:#c5d5ff;font:12px system-ui;cursor:pointer}
+button:hover{filter:brightness(1.12)}
+</style>
+</head>
+<body>
+<main class="panel">
+<header class="heading"><span>Tải xuống gần đây</span><div class="heading-actions"><button class="folder" onclick="send({action:'open_downloads_folder'})">Mở thư mục</button><button class="close" onclick="send({action:'toggle_downloads'})" aria-label="Đóng">×</button></div></header>
+<div class="list" id="downloadsList"></div>
+<footer class="footer"><button onclick="send({action:'open_downloads_folder'})">Xem tất cả nội dung tải xuống</button></footer>
+</main>
+<script>
+function send(value){window.ipc.postMessage(JSON.stringify(value))}
+window.setDownloadsState=state=>{
+ const list=document.getElementById('downloadsList');list.replaceChildren();
+ if(state.downloads.length===0){
+  const empty=document.createElement('div');empty.className='empty';empty.textContent='Chưa có nội dung tải xuống';list.append(empty);return;
+ }
+ for(const item of state.downloads){
+  const row=document.createElement('div');row.className='row';
+  const icon=item.preview?document.createElement('img'):document.createElement('span');
+  icon.className=item.preview?'preview':'icon';
+  if(item.preview){icon.src=item.preview;icon.alt='GIF';icon.draggable=true}else icon.textContent='↓';
+  const details=document.createElement('div');details.className='details';
+  const name=document.createElement('div');name.className='name';name.textContent=item.name;
+  const status=document.createElement('div');status.className='status';
+  status.textContent=item.status==='complete'?'Đã tải xuống':item.status==='in_progress'?'Đang tải xuống':'Tải xuống không thành công';
+  details.append(name,status);row.append(icon,details);
+  if(item.status==='complete'){
+   const open=document.createElement('button');open.className='open';open.textContent='Mở';
+   open.onclick=()=>send({action:'open_download',id:item.id});row.append(open);
+  }
+  list.append(row);
+ }
+};
+</script>
+</body>
+</html>"#;
+
 const TOOLBAR_HTML: &str = r#"<!doctype html>
 <html>
 <head>
@@ -1605,17 +1792,6 @@ select,.update{height:34px;border:1px solid #dfe4ec;border-radius:9px;background
 .update{background:#3348a5;color:#fff;border:0;cursor:pointer;font-weight:600;white-space:nowrap}
 .status{font-size:11px;color:#718096;white-space:nowrap}
 .downloads-toggle{width:36px;height:34px;border:1px solid #dfe4ec;border-radius:9px;background:#fff;color:#354052;font-size:17px;cursor:pointer}
-.downloads-panel{height:260px;padding:12px 16px;background:#20231f;color:#f5f5f2;overflow:auto}
-.downloads-panel[hidden]{display:none}
-.downloads-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-size:14px;font-weight:650}
-.downloads-folder{border:0;background:transparent;color:#a8c7fa;font:12px system-ui;cursor:pointer}
-.download-row{min-height:44px;display:flex;align-items:center;gap:12px;padding:6px 4px;border-top:1px solid #383b37}
-.download-icon{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:#343832;color:#d9e2d4}
-.download-details{min-width:0;flex:1}
-.download-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
-.download-status{color:#afb5ac;font-size:11px}
-.download-open{border:0;border-radius:7px;background:#3a4237;color:#e8f0e2;padding:6px 10px;cursor:pointer}
-.downloads-empty{padding:18px 4px;color:#afb5ac;text-align:center}
 .bookmarks{height:28px;padding:0 12px;display:flex;align-items:center;gap:6px;overflow-x:auto;background:#fff;border-top:1px solid #f0f2f5}
 .bookmark-save{height:23px;flex:none;padding:0 8px;border:1px solid #dfe4ec;border-radius:7px;background:#fff;color:#354052;font:11px system-ui;cursor:pointer}
 .bookmark-save.saved{color:#3155bd;background:#edf2ff}
@@ -1666,10 +1842,6 @@ button:hover{filter:brightness(.94)}
 <div class="utility-row"><span>Tải xuống gần đây</span><button class="utility-action" onclick="send({action:'toggle_downloads'})">Mở</button></div>
 <div class="utility-note">Chromee chưa hỗ trợ cài tiện ích Chrome. Để tải GIF lên Facebook, mở thư mục tải xuống rồi kéo tệp vào bài viết.</div>
 </section>
-<section class="downloads-panel" id="downloadsPanel" hidden>
-<div class="downloads-heading"><span>Tải xuống gần đây</span><button class="downloads-folder" onclick="send({action:'open_downloads_folder'})">Mở thư mục tải xuống</button></div>
-<div id="downloadsList"></div>
-</section>
 <div class="drag-overlay" id="dragOverlay" hidden><div class="drag-message">Thả tệp để mở trong tab mới</div></div>
 <script>
 function send(value){window.ipc.postMessage(JSON.stringify(value))}
@@ -1694,29 +1866,8 @@ window.setBrowserState=state=>{
  document.getElementById('updateMessage').textContent=state.updateMessage||'';
  const updateButton=document.getElementById('updateButton');
  updateButton.hidden=!state.updateAvailable;
- const downloadsPanel=document.getElementById('downloadsPanel');
- downloadsPanel.hidden=!state.downloads_open;
  document.getElementById('downloadsToggle').setAttribute('aria-expanded',String(state.downloads_open));
  document.getElementById('dragOverlay').hidden=!state.drag_over;
- const downloadsList=document.getElementById('downloadsList');downloadsList.replaceChildren();
- if(state.downloads.length===0){
-  const empty=document.createElement('div');empty.className='downloads-empty';empty.textContent='Chưa có nội dung tải xuống';downloadsList.append(empty);
- }else for(const item of state.downloads){
-  const row=document.createElement('div');row.className='download-row';
-  const icon=item.preview?document.createElement('img'):document.createElement('span');
-  icon.className=item.preview?'download-preview':'download-icon';
-  if(item.preview){icon.src=item.preview;icon.alt='GIF preview';icon.draggable=true}else icon.textContent='↓';
-  const details=document.createElement('div');details.className='download-details';
-  const name=document.createElement('div');name.className='download-name';name.textContent=item.name;
-  const status=document.createElement('div');status.className='download-status';
-  status.textContent=item.status==='complete'?'Đã tải xuống':item.status==='in_progress'?'Đang tải xuống':'Tải xuống không thành công';
-  details.append(name,status);row.append(icon,details);
-  if(item.status==='complete'){
-   const open=document.createElement('button');open.className='download-open';open.textContent='Mở';
-   open.onclick=()=>send({action:'open_download',id:item.id});row.append(open);
-  }
-  downloadsList.append(row);
- }
  const tabs=document.getElementById('tabs');tabs.replaceChildren();
  for(const item of state.tabs){
   const tab=document.createElement('button');tab.className='tab'+(item.id===state.active_tab?' active':'');
@@ -1749,10 +1900,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        base64_encode, download_name, downloads_directory, is_newer_version, is_restorable_url,
-        is_supported_theme, normalize_address, DownloadRecord, DownloadStatus, SavedSession,
-        SavedTab,
+        base64_encode, download_name, download_panel_bounds, downloads_directory, is_newer_version,
+        is_restorable_url, is_supported_theme, normalize_address, DownloadRecord, DownloadStatus,
+        SavedSession, SavedTab,
     };
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
 
     #[test]
     fn keeps_http_urls_and_adds_https_for_domains() {
@@ -1871,5 +2023,28 @@ mod tests {
 
         #[cfg(not(target_os = "windows"))]
         assert_eq!(downloads_directory(), dirs::download_dir());
+    }
+
+    #[test]
+    fn keeps_downloads_as_a_right_aligned_popup_without_expanding_the_toolbar() {
+        let bounds = download_panel_bounds(PhysicalSize::new(1120, 780), 1.0);
+        assert_eq!(
+            bounds.position.to_physical(1.0),
+            PhysicalPosition::new(748, 96)
+        );
+        assert_eq!(
+            bounds.size.to_physical::<u32>(1.0),
+            PhysicalSize::new(360, 430)
+        );
+
+        let small_bounds = download_panel_bounds(PhysicalSize::new(300, 220), 1.0);
+        assert_eq!(
+            small_bounds.position.to_physical(1.0),
+            PhysicalPosition::new(12, 96)
+        );
+        assert_eq!(
+            small_bounds.size.to_physical::<u32>(1.0),
+            PhysicalSize::new(276, 112)
+        );
     }
 }

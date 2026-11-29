@@ -9,6 +9,7 @@ AppId={{61A52DEB-F707-4EAE-B14B-13D1831CFB45}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=Chromee
+SetupIconFile=..\..\assets\Chromee.ico
 DefaultDirName={localappdata}\Programs\Chromee
 DefaultGroupName=Chromee
 UninstallDisplayIcon={app}\chromee.exe
