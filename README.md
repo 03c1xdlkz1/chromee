@@ -12,8 +12,14 @@ not a reimplementation of Chrome or the Chromium rendering engine.
 - Back, forward, and reload controls
 - `Ctrl+T`, `Ctrl+W`, and `Ctrl+L` shortcuts (`Command` on macOS)
 - Automatically saves open tabs and restores them on the next launch
+- A persistent bookmarks bar for saving and reopening pages
 - Saves the 20 most recent downloads, shows progress and outcome in a toolbar
-  panel, and lets you open a completed file or the downloads folder
+  panel, previews downloaded GIFs, and lets you open a completed file or the
+  downloads folder
+- Dragging a file onto the toolbar opens it in a new tab; pages retain the
+  WebView's native file-drop behavior for uploads such as Facebook posts
+- A built-in utilities menu with quick Facebook access and optional Vietnamese
+  Telex suggestions for `aw`, `ow`, `uw`, and `uow` sequences
 - Checks the latest GitHub release in the background at startup and offers a
   button to open the download page when an update is available
 - Six anime-inspired animated browser themes: original, sakura, starlight,
@@ -52,5 +58,5 @@ on GitHub without blocking the browser window. The Windows release starts
 without showing a console window; debug builds keep the console for diagnostics.
 
 This prototype has not been benchmarked against Chrome; page rendering and
-startup performance depend on the platform WebView. Features such as profile
-management, bookmarks, and an extension system are not implemented.
+startup performance depend on the platform WebView. It does not support
+installing Chrome extensions or managing browser profiles.

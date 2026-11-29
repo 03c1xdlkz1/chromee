@@ -25,14 +25,17 @@ use winit::{
 };
 use wry::{dpi::Position, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
-const TOOLBAR_HEIGHT: u32 = 96;
+const TOOLBAR_HEIGHT: u32 = 124;
 const DOWNLOADS_PANEL_HEIGHT: u32 = 260;
+const UTILITIES_PANEL_EXTRA_HEIGHT: u32 = 170;
 const MAX_DOWNLOAD_HISTORY: usize = 20;
+const MAX_GIF_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GIF_PREVIEWS: usize = 3;
 const START_URL: &str = "https://www.google.com";
 const MAX_LIVE_TABS: usize = 2;
 const RELEASES_URL: &str = "https://github.com/03c1xdlkz1/chromee/releases/latest";
 const RELEASE_API_URL: &str = "https://api.github.com/repos/03c1xdlkz1/chromee/releases/latest";
-const THEMES: [&str; 5] = ["classic", "sakura", "starlight", "aurora", "sunset"];
+const THEMES: [&str; 6] = ["classic", "sakura", "starlight", "aurora", "sunset", "neon"];
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -49,13 +52,23 @@ enum UiAction {
     ToggleDownloads,
     OpenDownload { id: u64 },
     OpenDownloadsFolder,
+    ToggleBookmark,
+    ToggleUtilities,
+    SetTelex { enabled: bool },
+    OpenFacebook,
 }
 
 #[derive(Debug)]
 enum UserEvent {
     Ui(String),
-    PageUrl { id: u64, url: String },
-    PageTitle { id: u64, title: String },
+    PageUrl {
+        id: u64,
+        url: String,
+    },
+    PageTitle {
+        id: u64,
+        title: String,
+    },
     UpdateCheck(Result<Option<String>, String>),
     DownloadStarted {
         id: u64,
@@ -68,6 +81,7 @@ enum UserEvent {
         path: Option<PathBuf>,
         success: bool,
     },
+    DropFiles(Vec<PathBuf>),
 }
 
 struct Tab {
@@ -84,6 +98,8 @@ struct SavedSession {
     active_tab: Option<u64>,
     #[serde(default = "default_theme")]
     theme: String,
+    #[serde(default = "default_telex_enabled")]
+    telex_enabled: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -100,7 +116,15 @@ struct DownloadRecord {
     path: PathBuf,
     #[serde(skip)]
     url: String,
+    #[serde(skip)]
+    preview: Option<String>,
     status: DownloadStatus,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Bookmark {
+    title: String,
+    url: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
@@ -120,11 +144,14 @@ struct Browser {
     usage_clock: u64,
     modifiers: ModifiersState,
     theme: String,
+    telex_enabled: bool,
     update_message: Option<String>,
     update_available: bool,
     update_check_started: bool,
     downloads_open: bool,
     downloads: Vec<DownloadRecord>,
+    bookmarks: Vec<Bookmark>,
+    utilities_open: bool,
     download_ids: Arc<AtomicU64>,
     proxy: EventLoopProxy<UserEvent>,
 }
@@ -140,11 +167,14 @@ impl Browser {
             usage_clock: 0,
             modifiers: ModifiersState::empty(),
             theme: default_theme(),
+            telex_enabled: default_telex_enabled(),
             update_message: Some("Đang kiểm tra cập nhật...".to_owned()),
             update_available: false,
             update_check_started: false,
             downloads_open: false,
             downloads: Vec::new(),
+            bookmarks: Vec::new(),
+            utilities_open: false,
             download_ids: Arc::new(AtomicU64::new(1)),
             proxy,
         }
@@ -180,6 +210,10 @@ impl Browser {
             .with_bounds(page_bounds(size, toolbar_height))
             .with_visible(false)
             .with_url(url)
+            .with_initialization_script(format!(
+                "window.__chromeeTelexDefault={};{TELEX_SCRIPT}",
+                self.telex_enabled
+            ))
             .with_on_page_load_handler(move |event, page_url| {
                 if matches!(event, PageLoadEvent::Finished) {
                     let _ = proxy_for_url.send_event(UserEvent::PageUrl { id, url: page_url });
@@ -214,15 +248,21 @@ impl Browser {
                 }
             })
             .with_download_completed_handler(move |url, path, success| {
-                if let Err(error) = proxy_for_download_completion.send_event(
-                    UserEvent::DownloadCompleted { url, path, success },
-                ) {
+                if let Err(error) = proxy_for_download_completion
+                    .send_event(UserEvent::DownloadCompleted { url, path, success })
+                {
                     eprintln!("Could not record browser download completion: {error}");
                 }
             });
 
         match builder.build_as_child(window) {
-            Ok(webview) => Some(webview),
+            Ok(webview) => {
+                let script = format!("window.__chromeeSetTelexEnabled?.({});", self.telex_enabled);
+                if let Err(error) = webview.evaluate_script(&script) {
+                    eprintln!("Could not initialize Vietnamese typing suggestions: {error}");
+                }
+                Some(webview)
+            }
             Err(error) => {
                 eprintln!("Could not create browser tab: {error}");
                 None
@@ -374,6 +414,14 @@ impl Browser {
             }
             UiAction::ToggleDownloads => {
                 self.downloads_open = !self.downloads_open;
+                self.utilities_open = false;
+                if self.downloads_open {
+                    self.prepare_gif_previews();
+                } else {
+                    for download in &mut self.downloads {
+                        download.preview = None;
+                    }
+                }
                 if let Some(window) = self.window.as_ref() {
                     self.resize_webviews(window.inner_size());
                 }
@@ -381,6 +429,28 @@ impl Browser {
             }
             UiAction::OpenDownload { id } => self.open_download(id),
             UiAction::OpenDownloadsFolder => self.open_downloads_folder(),
+            UiAction::ToggleBookmark => self.toggle_bookmark(),
+            UiAction::ToggleUtilities => {
+                self.utilities_open = !self.utilities_open;
+                if self.utilities_open && self.downloads_open {
+                    self.downloads_open = false;
+                    for download in &mut self.downloads {
+                        download.preview = None;
+                    }
+                }
+                if let Some(window) = self.window.as_ref() {
+                    self.resize_webviews(window.inner_size());
+                }
+                self.update_toolbar();
+            }
+            UiAction::SetTelex { enabled } => self.set_telex_enabled(enabled),
+            UiAction::OpenFacebook => {
+                self.utilities_open = false;
+                if let Some(window) = self.window.as_ref() {
+                    self.resize_webviews(window.inner_size());
+                }
+                self.create_tab("https://www.facebook.com");
+            }
             UiAction::Reload => {
                 if let Some(tab) = self.active_tab_mut() {
                     if let Some(webview) = tab.webview.as_ref() {
@@ -389,6 +459,75 @@ impl Browser {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(tab) = self.tabs.iter().find(|tab| Some(tab.id) == self.active_tab) else {
+            return;
+        };
+        let url = tab.url.clone();
+        if !is_restorable_url(&url) || url == "about:blank" {
+            return;
+        }
+        if let Some(index) = self
+            .bookmarks
+            .iter()
+            .position(|bookmark| bookmark.url == url)
+        {
+            self.bookmarks.remove(index);
+        } else {
+            self.bookmarks.push(Bookmark {
+                title: tab.title.clone(),
+                url,
+            });
+        }
+        self.save_bookmarks();
+        self.update_toolbar();
+    }
+
+    fn save_bookmarks(&self) {
+        let Some(path) = bookmarks_path() else {
+            eprintln!("Could not find a local data directory to save bookmarks");
+            return;
+        };
+        let result = (|| {
+            let parent = path.parent().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid bookmarks path")
+            })?;
+            fs::create_dir_all(parent)?;
+            let contents = serde_json::to_vec_pretty(&self.bookmarks)?;
+            fs::write(path, contents)
+        })();
+        if let Err(error) = result {
+            eprintln!("Could not save browser bookmarks: {error}");
+        }
+    }
+
+    fn set_telex_enabled(&mut self, enabled: bool) {
+        self.telex_enabled = enabled;
+        for tab in &self.tabs {
+            if let Some(webview) = tab.webview.as_ref() {
+                let script = format!("window.__chromeeSetTelexEnabled?.({enabled});");
+                if let Err(error) = webview.evaluate_script(&script) {
+                    eprintln!("Could not update Vietnamese typing suggestions: {error}");
+                }
+            }
+        }
+        self.update_toolbar();
+        self.save_session();
+    }
+
+    fn open_dropped_files(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            if !path.is_file() {
+                eprintln!("Ignoring dropped path that is not a regular file");
+                continue;
+            }
+            match Url::from_file_path(&path) {
+                Ok(url) => self.create_tab(url.as_str()),
+                Err(()) => eprintln!("Could not open dropped file path"),
             }
         }
     }
@@ -414,6 +553,25 @@ impl Browser {
         let state = ToolbarState {
             active_tab: active_id,
             theme: self.theme.clone(),
+            telex_enabled: self.telex_enabled,
+            is_bookmarked: self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == active_id)
+                .is_some_and(|tab| {
+                    self.bookmarks
+                        .iter()
+                        .any(|bookmark| bookmark.url == tab.url)
+                }),
+            utilities_open: self.utilities_open,
+            bookmarks: self
+                .bookmarks
+                .iter()
+                .map(|bookmark| ToolbarBookmark {
+                    title: bookmark.title.clone(),
+                    url: bookmark.url.clone(),
+                })
+                .collect(),
             update_message: self.update_message.clone(),
             update_available: self.update_available,
             downloads_open: self.downloads_open,
@@ -423,6 +581,7 @@ impl Browser {
                 .map(|download| ToolbarDownload {
                     id: download.id,
                     name: download.name.clone(),
+                    preview: download.preview.clone(),
                     status: match download.status {
                         DownloadStatus::InProgress => "in_progress",
                         DownloadStatus::Complete => "complete",
@@ -468,6 +627,7 @@ impl Browser {
                 .collect(),
             active_tab: self.active_tab,
             theme: self.theme.clone(),
+            telex_enabled: self.telex_enabled,
         };
         let result = (|| {
             let parent = path.parent().ok_or_else(|| {
@@ -500,11 +660,33 @@ impl Browser {
         }
     }
 
+    fn prepare_gif_previews(&mut self) {
+        for download in &mut self.downloads {
+            download.preview = None;
+        }
+        let mut previews = 0;
+        for download in &mut self.downloads {
+            if previews == MAX_GIF_PREVIEWS {
+                break;
+            }
+            if download.status == DownloadStatus::Complete {
+                download.preview = gif_preview(&download.path);
+                if download.preview.is_some() {
+                    previews += 1;
+                }
+            }
+        }
+    }
+
     fn restore_downloads(&mut self) {
         let Some(downloads) = load_downloads() else {
             return;
         };
-        let max_id = downloads.iter().map(|download| download.id).max().unwrap_or(0);
+        let max_id = downloads
+            .iter()
+            .map(|download| download.id)
+            .max()
+            .unwrap_or(0);
         self.download_ids
             .store(max_id.saturating_add(1).max(1), Ordering::Relaxed);
         self.downloads = downloads
@@ -513,6 +695,7 @@ impl Browser {
                 if download.status == DownloadStatus::InProgress {
                     download.status = DownloadStatus::Failed;
                 }
+                download.preview = None;
                 download
             })
             .take(MAX_DOWNLOAD_HISTORY)
@@ -528,6 +711,7 @@ impl Browser {
                 name,
                 path,
                 url,
+                preview: None,
                 status: DownloadStatus::InProgress,
             },
         );
@@ -539,8 +723,7 @@ impl Browser {
     fn record_download_completed(&mut self, url: String, path: Option<PathBuf>, success: bool) {
         let download = self.downloads.iter_mut().find(|download| {
             download.status == DownloadStatus::InProgress
-                && (path.as_ref().is_some_and(|path| path == &download.path)
-                    || download.url == url)
+                && (path.as_ref().is_some_and(|path| path == &download.path) || download.url == url)
         });
         let Some(download) = download else {
             eprintln!("Could not match completed download to its history entry");
@@ -557,6 +740,10 @@ impl Browser {
         } else {
             DownloadStatus::Failed
         };
+        download.preview = None;
+        if self.downloads_open {
+            self.prepare_gif_previews();
+        }
         self.save_downloads();
         self.update_toolbar();
     }
@@ -610,6 +797,11 @@ impl Browser {
                 DOWNLOADS_PANEL_HEIGHT
             } else {
                 0
+            }
+            + if self.utilities_open {
+                UTILITIES_PANEL_EXTRA_HEIGHT
+            } else {
+                0
             };
         (logical_height as f64 * scale) as u32
     }
@@ -620,6 +812,7 @@ impl Browser {
         } else {
             default_theme()
         };
+        self.telex_enabled = session.telex_enabled;
         self.tabs = session
             .tabs
             .into_iter()
@@ -766,9 +959,22 @@ impl ApplicationHandler<UserEvent> for Browser {
         let scale = window.scale_factor();
         let toolbar_height = (TOOLBAR_HEIGHT as f64 * scale) as u32;
         let proxy = self.proxy.clone();
+        let drop_proxy = self.proxy.clone();
         let toolbar = WebViewBuilder::new()
             .with_html(TOOLBAR_HTML)
             .with_bounds(toolbar_bounds(size, toolbar_height))
+            .with_drag_drop_handler(move |event| match event {
+                wry::DragDropEvent::Drop { paths, .. } => {
+                    if let Err(error) = drop_proxy.send_event(UserEvent::DropFiles(paths)) {
+                        eprintln!("Could not open dropped files: {error}");
+                    }
+                    true
+                }
+                wry::DragDropEvent::Enter { .. }
+                | wry::DragDropEvent::Over { .. }
+                | wry::DragDropEvent::Leave => true,
+                _ => false,
+            })
             .with_ipc_handler(move |request| {
                 if let Err(error) = proxy.send_event(UserEvent::Ui(request.body().clone())) {
                     eprintln!("Could not dispatch browser action: {error}");
@@ -782,6 +988,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.toolbar = Some(toolbar);
                 self.start_update_check();
                 self.restore_downloads();
+                self.bookmarks = load_bookmarks().unwrap_or_default();
                 if let Some(session) = load_session() {
                     self.restore_session(session);
                 } else {
@@ -829,6 +1036,7 @@ impl ApplicationHandler<UserEvent> for Browser {
             UserEvent::DownloadCompleted { url, path, success } => {
                 self.record_download_completed(url, path, success)
             }
+            UserEvent::DropFiles(paths) => self.open_dropped_files(paths),
         }
     }
 
@@ -864,23 +1072,34 @@ impl ApplicationHandler<UserEvent> for Browser {
 struct ToolbarState {
     active_tab: u64,
     theme: String,
+    telex_enabled: bool,
+    is_bookmarked: bool,
+    utilities_open: bool,
     update_message: Option<String>,
     update_available: bool,
     downloads_open: bool,
     downloads: Vec<ToolbarDownload>,
     tabs: Vec<ToolbarTab>,
+    bookmarks: Vec<ToolbarBookmark>,
 }
 
 #[derive(Serialize)]
 struct ToolbarDownload {
     id: u64,
     name: String,
+    preview: Option<String>,
     status: &'static str,
 }
 
 #[derive(Serialize)]
 struct ToolbarTab {
     id: u64,
+    title: String,
+    url: String,
+}
+
+#[derive(Serialize)]
+struct ToolbarBookmark {
     title: String,
     url: String,
 }
@@ -897,6 +1116,10 @@ struct LatestRelease {
 
 fn default_theme() -> String {
     "classic".to_owned()
+}
+
+fn default_telex_enabled() -> bool {
+    true
 }
 
 fn check_for_update() -> Result<Option<String>, String> {
@@ -989,6 +1212,10 @@ fn downloads_history_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|directory| directory.join("Chromee").join("downloads.json"))
 }
 
+fn bookmarks_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|directory| directory.join("Chromee").join("bookmarks.json"))
+}
+
 fn downloads_directory() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -1019,18 +1246,82 @@ fn load_downloads() -> Option<Vec<DownloadRecord>> {
     }
 }
 
+fn load_bookmarks() -> Option<Vec<Bookmark>> {
+    let path = bookmarks_path()?;
+    let contents = match fs::read(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("Could not read browser bookmarks: {error}");
+            return None;
+        }
+    };
+    match serde_json::from_slice::<Vec<Bookmark>>(&contents) {
+        Ok(bookmarks) => Some(
+            bookmarks
+                .into_iter()
+                .filter(|bookmark| is_restorable_url(&bookmark.url))
+                .collect(),
+        ),
+        Err(error) => {
+            eprintln!("Could not parse browser bookmarks: {error}");
+            None
+        }
+    }
+}
+
+fn gif_preview(path: &Path) -> Option<String> {
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+    {
+        return None;
+    }
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > MAX_GIF_PREVIEW_BYTES {
+        return None;
+    }
+    let contents = fs::read(path).ok()?;
+    Some(format!(
+        "data:image/gif;base64,{}",
+        base64_encode(&contents)
+    ))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(TABLE[(first >> 2) as usize] as char);
+        encoded.push(TABLE[(((first & 0b11) << 4) | (second >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            encoded.push(TABLE[(((second & 0b1111) << 2) | (third >> 6)) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+        if chunk.len() > 2 {
+            encoded.push(TABLE[(third & 0b111111) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+
 fn download_name(url: &str, id: u64, suggested_name: Option<&str>) -> String {
     let filename = suggested_name
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            Url::parse(url)
-                .ok()
-                .and_then(|url| {
-                    url.path_segments()
-                        .and_then(|mut segments| segments.next_back())
-                        .map(str::to_owned)
-                })
+            Url::parse(url).ok().and_then(|url| {
+                url.path_segments()
+                    .and_then(|mut segments| segments.next_back())
+                    .map(str::to_owned)
+            })
         })
         .unwrap_or_default();
     let mut sanitized = filename
@@ -1059,10 +1350,12 @@ fn download_target(
     id: u64,
     suggested_name: Option<&str>,
 ) -> Result<(String, PathBuf), String> {
-    let directory = downloads_directory()
-        .ok_or_else(|| "downloads directory is unavailable".to_owned())?;
+    let directory =
+        downloads_directory().ok_or_else(|| "downloads directory is unavailable".to_owned())?;
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let directory = directory.canonicalize().map_err(|error| error.to_string())?;
+    let directory = directory
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
     let original_name = download_name(url, id, suggested_name);
     let (stem, extension) = {
         let filename = Path::new(&original_name);
@@ -1071,14 +1364,35 @@ fn download_target(
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or("download"),
-            filename.extension().and_then(|extension| extension.to_str()),
+            filename
+                .extension()
+                .and_then(|extension| extension.to_str()),
         )
     };
     let reserved_windows_name = matches!(
         stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
-            | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4"
-            | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
     );
     let (stem, safe_original_name) = if reserved_windows_name {
         (
@@ -1142,6 +1456,96 @@ fn is_restorable_url(address: &str) -> bool {
         .unwrap_or(false)
 }
 
+const TELEX_SCRIPT: &str = r#"(()=>{
+ if(window.__chromeeTelexInit)return;
+ window.__chromeeTelexInit=true;
+ let enabled=window.__chromeeTelexDefault!==false;
+ let suggestion=null;
+ const host=document.createElement('div');
+ host.style.cssText='all:initial;position:fixed;z-index:2147483647;right:14px;bottom:14px';
+ const shadow=host.attachShadow({mode:'closed'});
+ shadow.innerHTML='<style>:host{all:initial}.box{display:flex;align-items:center;gap:8px;padding:9px 11px;border:1px solid #536078;border-radius:10px;background:#1f2937;color:#fff;font:12px system-ui;box-shadow:0 6px 24px #0007}.word{font-weight:650}.choice{border:0;border-radius:6px;padding:6px 9px;background:#e8edff;color:#17233f;font:12px system-ui;cursor:pointer}.keep{background:#374151;color:#fff}</style><div class="box" hidden><span class="word"></span><button class="choice use"></button><button class="choice keep">Giữ nguyên</button></div>';
+ const box=shadow.querySelector('.box');
+ const setVisible=visible=>{box.hidden=!visible};
+ const convert=value=>value.replace(/uow|aw|ow|uw/gi,match=>{
+  const c=(letter,lower,upper)=>letter===letter.toUpperCase()?upper:lower;
+  const lower=match.toLowerCase();
+  if(lower==='uow')return c(match[0],'ư','Ư')+c(match[1],'ơ','Ơ');
+  if(lower==='aw')return c(match[0],'ă','Ă');
+  if(lower==='ow')return c(match[0],'ơ','Ơ');
+  return c(match[0],'ư','Ư');
+ });
+ const editable=element=>{
+  if(!(element instanceof HTMLElement))return false;
+  if(element.isContentEditable)return true;
+  if(element instanceof HTMLTextAreaElement)return true;
+  if(element instanceof HTMLInputElement)return /^(text|search|email|url|tel)$/i.test(element.type);
+  return false;
+ };
+ const readBeforeCaret=element=>{
+  if(element instanceof HTMLInputElement||element instanceof HTMLTextAreaElement){
+   if(element.selectionStart===null||element.selectionStart!==element.selectionEnd)return null;
+   return {text:element.value.slice(0,element.selectionStart),start:element.selectionStart,end:element.selectionStart};
+  }
+  const selection=window.getSelection();
+  if(!selection||!selection.isCollapsed||!selection.anchorNode||!element.contains(selection.anchorNode))return null;
+  const range=document.createRange();range.selectNodeContents(element);
+  range.setEnd(selection.anchorNode,selection.anchorOffset);
+  const text=range.toString();return {text,start:text.length,end:text.length};
+ };
+ const nodeAt=(root,offset)=>{
+  const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);let node,remaining=offset,last=null;
+  while((node=walker.nextNode())){
+   last=node;
+   if(remaining<=node.length)return {node,offset:remaining};
+   remaining-=node.length;
+  }
+  return last?{node:last,offset:last.length}:null;
+ };
+ const render=(element,word,start,end,converted)=>{
+  suggestion={element,word,start,end,converted};
+  shadow.querySelector('.word').textContent=word+' → '+converted;
+  shadow.querySelector('.use').textContent='Dùng '+converted;
+  setVisible(true);
+ };
+ const update=event=>{
+  const element=event.target;
+  if(!enabled||!editable(element)){setVisible(false);return}
+  const cursor=readBeforeCaret(element);
+  if(!cursor){setVisible(false);return}
+  const match=cursor.text.match(/[^\s]+$/);
+  if(!match||!/[w]/i.test(match[0])){setVisible(false);return}
+  const converted=convert(match[0]);
+  if(converted===match[0]){setVisible(false);return}
+  render(element,match[0],cursor.start-match[0].length,cursor.end,converted);
+ };
+ const choose=use=>{
+  if(!suggestion)return;
+  const {element,word,start,end,converted}=suggestion;const replacement=use?converted:word;
+  if(element instanceof HTMLInputElement||element instanceof HTMLTextAreaElement){
+   element.setRangeText(replacement,start,end,'end');
+   element.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertReplacementText',data:replacement}));
+  }else{
+   const from=nodeAt(element,start),to=nodeAt(element,end);
+   if(from&&to){
+    const range=document.createRange();range.setStart(from.node,from.offset);range.setEnd(to.node,to.offset);
+    range.deleteContents();const inserted=document.createTextNode(replacement);range.insertNode(inserted);
+    range.setStartAfter(inserted);range.collapse(true);const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+    element.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertReplacementText',data:replacement}));
+   }
+  }
+  suggestion=null;setVisible(false);
+ };
+ shadow.querySelector('.use').addEventListener('pointerdown',event=>event.preventDefault());
+ shadow.querySelector('.keep').addEventListener('pointerdown',event=>event.preventDefault());
+ shadow.querySelector('.use').addEventListener('click',()=>choose(true));
+ shadow.querySelector('.keep').addEventListener('click',()=>choose(false));
+ document.addEventListener('input',update,true);
+ window.__chromeeSetTelexEnabled=value=>{enabled=Boolean(value);if(!enabled){suggestion=null;setVisible(false)}};
+ const attach=()=>document.documentElement?.append(host);
+ if(document.documentElement)attach();else document.addEventListener('DOMContentLoaded',attach,{once:true});
+})();"#;
+
 const TOOLBAR_HTML: &str = r#"<!doctype html>
 <html>
 <head>
@@ -1189,6 +1593,20 @@ select,.update{height:34px;border:1px solid #dfe4ec;border-radius:9px;background
 .download-status{color:#afb5ac;font-size:11px}
 .download-open{border:0;border-radius:7px;background:#3a4237;color:#e8f0e2;padding:6px 10px;cursor:pointer}
 .downloads-empty{padding:18px 4px;color:#afb5ac;text-align:center}
+.bookmarks{height:28px;padding:0 12px;display:flex;align-items:center;gap:6px;overflow-x:auto;background:#fff;border-top:1px solid #f0f2f5}
+.bookmark-save{height:23px;flex:none;padding:0 8px;border:1px solid #dfe4ec;border-radius:7px;background:#fff;color:#354052;font:11px system-ui;cursor:pointer}
+.bookmark-save.saved{color:#3155bd;background:#edf2ff}
+.bookmark-link{max-width:170px;height:23px;flex:none;padding:0 8px;border:0;border-radius:6px;background:transparent;color:#354052;font:11px system-ui;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bookmark-link:hover{background:#f0f3f8}
+.utilities{height:34px;padding:0 9px;border:1px solid #dfe4ec;border-radius:9px;background:#fff;color:#354052;font:12px system-ui;cursor:pointer}
+.utilities-menu{position:absolute;z-index:5;right:10px;top:82px;width:280px;padding:12px;border:1px solid #353535;border-radius:12px;background:#202020;color:#f5f5f5;box-shadow:0 8px 26px #0006}
+.utilities-menu[hidden]{display:none}
+.utilities-heading{font-size:14px;font-weight:650;margin-bottom:10px}
+.utility-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 2px;border-top:1px solid #383838;font-size:12px}
+.utility-action{border:0;border-radius:7px;background:#393939;color:#f5f5f5;padding:7px 10px;font:12px system-ui;cursor:pointer}
+.utility-note{color:#bbb;font-size:11px;line-height:1.45;padding-top:8px}
+#telexEnabled{width:auto}
+.download-preview{width:42px;height:34px;object-fit:cover;border-radius:5px;background:#343832}
 button:hover{filter:brightness(.94)}
 @media(prefers-reduced-motion:reduce){.tabs::before,.tabs::after{animation:none}}
 @media(max-width:760px){.status{display:none}select{max-width:110px}.update{padding:0 7px}}
@@ -1207,10 +1625,21 @@ button:hover{filter:brightness(.94)}
 <option value="starlight">Trời sao</option><option value="aurora">Cực quang</option>
 <option value="sunset">Hoàng hôn</option><option value="neon">Neon anime</option>
 </select>
+<button class="utilities" id="utilitiesToggle" onclick="send({action:'toggle_utilities'})" aria-expanded="false">Tiện ích</button>
 <span class="status" id="updateMessage"></span>
 <button class="update" id="updateButton" hidden onclick="send({action:'open_update'})">Cập nhật</button>
 <button class="downloads-toggle" id="downloadsToggle" onclick="send({action:'toggle_downloads'})" title="Tải xuống gần đây" aria-label="Tải xuống gần đây">↓</button>
 </div>
+<div class="bookmarks" id="bookmarks">
+<button class="bookmark-save" id="bookmarkSave" onclick="send({action:'toggle_bookmark'})">☆ Lưu tab</button>
+</div>
+<section class="utilities-menu" id="utilitiesMenu" hidden>
+<div class="utilities-heading">Tiện ích Chromee</div>
+<label class="utility-row">Gợi ý gõ tiếng Việt Telex<input id="telexEnabled" type="checkbox"></label>
+<div class="utility-row"><span>Mở Facebook trong tab mới</span><button class="utility-action" onclick="send({action:'open_facebook'})">Mở</button></div>
+<div class="utility-row"><span>Tải xuống gần đây</span><button class="utility-action" onclick="send({action:'toggle_downloads'})">Mở</button></div>
+<div class="utility-note">Chromee chưa hỗ trợ cài tiện ích Chrome. Để tải GIF lên Facebook, mở thư mục tải xuống rồi kéo tệp vào bài viết.</div>
+</section>
 <section class="downloads-panel" id="downloadsPanel" hidden>
 <div class="downloads-heading"><span>Tải xuống gần đây</span><button class="downloads-folder" onclick="send({action:'open_downloads_folder'})">Mở thư mục tải xuống</button></div>
 <div id="downloadsList"></div>
@@ -1219,9 +1648,22 @@ button:hover{filter:brightness(.94)}
 function send(value){window.ipc.postMessage(JSON.stringify(value))}
 document.getElementById('form').addEventListener('submit',e=>{e.preventDefault();send({action:'navigate',url:document.getElementById('address').value})});
 document.getElementById('theme').addEventListener('change',e=>send({action:'set_theme',theme:e.target.value}));
+document.getElementById('telexEnabled').addEventListener('change',e=>send({action:'set_telex',enabled:e.target.checked}));
 window.setBrowserState=state=>{
  document.body.dataset.theme=state.theme;
  document.getElementById('theme').value=state.theme;
+ document.getElementById('telexEnabled').checked=state.telex_enabled;
+ document.getElementById('utilitiesMenu').hidden=!state.utilities_open;
+ document.getElementById('utilitiesToggle').setAttribute('aria-expanded',String(state.utilities_open));
+ const bookmarkSave=document.getElementById('bookmarkSave');
+ bookmarkSave.classList.toggle('saved',state.is_bookmarked);
+ bookmarkSave.textContent=state.is_bookmarked?'★ Đã lưu':'☆ Lưu tab';
+ const bookmarkBar=document.getElementById('bookmarks');
+ for(const old of [...bookmarkBar.querySelectorAll('.bookmark-link')])old.remove();
+ for(const item of state.bookmarks){
+  const link=document.createElement('button');link.className='bookmark-link';link.textContent=item.title||item.url;
+  link.title=item.url;link.onclick=()=>send({action:'navigate',url:item.url});bookmarkBar.append(link);
+ }
  document.getElementById('updateMessage').textContent=state.updateMessage||'';
  const updateButton=document.getElementById('updateButton');
  updateButton.hidden=!state.updateAvailable;
@@ -1233,7 +1675,9 @@ window.setBrowserState=state=>{
   const empty=document.createElement('div');empty.className='downloads-empty';empty.textContent='Chưa có nội dung tải xuống';downloadsList.append(empty);
  }else for(const item of state.downloads){
   const row=document.createElement('div');row.className='download-row';
-  const icon=document.createElement('span');icon.className='download-icon';icon.textContent='↓';
+  const icon=item.preview?document.createElement('img'):document.createElement('span');
+  icon.className=item.preview?'download-preview':'download-icon';
+  if(item.preview){icon.src=item.preview;icon.alt='GIF preview';icon.draggable=true}else icon.textContent='↓';
   const details=document.createElement('div');details.className='download-details';
   const name=document.createElement('div');name.className='download-name';name.textContent=item.name;
   const status=document.createElement('div');status.className='download-status';
@@ -1277,7 +1721,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        download_name, downloads_directory, is_newer_version, is_restorable_url,
+        base64_encode, download_name, downloads_directory, is_newer_version, is_restorable_url,
         is_supported_theme, normalize_address, DownloadRecord, DownloadStatus, SavedSession,
         SavedTab,
     };
@@ -1322,13 +1766,16 @@ mod tests {
             }],
             active_tab: Some(7),
             theme: "sakura".to_owned(),
+            telex_enabled: true,
         };
         let encoded = serde_json::to_vec(&session).unwrap();
         let decoded: SavedSession = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.active_tab, Some(7));
         assert_eq!(decoded.tabs[0].url, "https://example.com/");
         assert_eq!(decoded.theme, "sakura");
+        assert!(decoded.telex_enabled);
         assert!(is_supported_theme(&decoded.theme));
+        assert!(is_supported_theme("neon"));
         assert!(!is_supported_theme("untrusted-theme"));
     }
 
@@ -1364,12 +1811,26 @@ mod tests {
             name: "report.pdf".to_owned(),
             path: "downloads/report.pdf".into(),
             url: "https://example.com/files/report.pdf".to_owned(),
+            preview: None,
             status: DownloadStatus::Complete,
         };
         let encoded = serde_json::to_vec(&record).unwrap();
         let decoded: DownloadRecord = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.status, DownloadStatus::Complete);
         assert_eq!(decoded.path, record.path);
+    }
+
+    #[test]
+    fn base64_encodes_gif_preview_bytes() {
+        assert_eq!(base64_encode(b"GIF"), "R0lG");
+        assert_eq!(base64_encode(b"GIF8"), "R0lGOA==");
+    }
+
+    #[test]
+    fn old_saved_sessions_keep_telex_suggestions_enabled() {
+        let session: SavedSession =
+            serde_json::from_str(r#"{"tabs":[],"active_tab":null,"theme":"classic"}"#).unwrap();
+        assert!(session.telex_enabled);
     }
 
     #[test]
